@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter
 
-from app.api import coros, health, users
+from app.api import ai, coros, health, users
 
 api_router = APIRouter()
 
@@ -10,3 +10,4 @@ api_router = APIRouter()
 # api_router.include_router(health.router)
 api_router.include_router(users.router)
 api_router.include_router(coros.router)
+api_router.include_router(ai.router)
