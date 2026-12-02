@@ -22,14 +22,15 @@ import logging
 import uuid
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.activity import Activity
 from app.models.chat_message import ChatMessage
 from app.models.daily_metrics import DailyMetric
 from app.models.user import User, UserProfile
-from app.services import ai_service, llm_client
+from app.core.config import settings
+from app.services import ai_service, kb_service, llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,10 @@ HISTORY_LIMIT = 12
 # 用户一句话最长多少字（超了直接截断，避免有人灌垃圾）
 MAX_QUESTION_CHARS = 500
 
-SYSTEM_PROMPT = """你是一位专业跑步教练，叫"教练"。说话务实、直接、不吹捧。
+# 知识库查询结果的小缓存（同一个问题在一次进程里只算一次；200 条封顶，防止无限涨）
+_KB_CALL_CACHE: dict[str, dict] = {}
+
+SYSTEM_PROMPT_BASE = """你是一位专业跑步教练，叫"教练"。说话务实、直接、不吹捧。
 规矩：
 1. 需要数据时调用工具去查，不要凭印象编数字
 2. 凡是具体数字（配速、心率、距离、负荷、日期、活动 id），必须来自工具返回的结果。
@@ -50,6 +54,16 @@ SYSTEM_PROMPT = """你是一位专业跑步教练，叫"教练"。说话务实�
 5. 回答用中文，控制在 250 字以内，不要用表格
 6. 如果用户的诉求有风险（带伤训练、连续高强度、明显超量），先提醒再给建议
 """
+
+# 知识库相关规矩：开关关掉时这两条不拼进去（那时候也没有 search_kb 工具）
+SYSTEM_PROMPT_KB = """7. 凡是"正常吗""该多少""这样行不行"这类**判断标准**的问题（心率区间、配速区间、周跑量涨幅、
+   心率漂移、步频跑姿、伤病、恢复、营养、装备），**必须先调用 search_kb 查知识库再回答**——
+   即使你自己记得答案也要查（以知识库为准，你的记忆可能过时或记错）；
+   查不到就照实说"资料里没查到"；知识库明确说"资料未给出"的，就说"这个没有公认阈值"，**不许自己编一个数**
+8. 引用知识库结论时不必报文件路径，但如果用户问依据，就说"知识库里有研究支撑"
+"""
+
+SYSTEM_PROMPT = SYSTEM_PROMPT_BASE + SYSTEM_PROMPT_KB
 
 # 工具清单（给模型看的说明书）。注意：user_id 不在参数里 —— 那是服务端塞的
 TOOLS: list[dict] = [
@@ -114,7 +128,31 @@ TOOLS: list[dict] = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_kb",
+            "description": (
+                "查跑步知识库（184 篇中文/英文资料，每条带证据等级）：训练方法、心率区间、"
+                "配速策略、伤病、恢复、营养、装备。问'正常范围/该多少/行不行'这类标准问题时用它"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "关键词，用中文口语就行，比如'心率漂移多少算正常'"}
+                },
+                "required": ["query"],
+            },
+        },
+    },
 ]
+
+
+def active_tools() -> list[dict]:
+    """按开关返回可用的工具清单。关掉知识库时，连 search_kb 这个工具都不给模型看。"""
+    if settings.kb_enabled:
+        return TOOLS
+    return [tool for tool in TOOLS if tool["function"]["name"] != "search_kb"]
 
 
 def new_session_key() -> str:
@@ -230,12 +268,51 @@ async def _tool_get_my_profile(db: AsyncSession, user: User, args: dict) -> dict
     }
 
 
+async def _tool_search_kb(db: AsyncSession, user: User, args: dict) -> dict:
+    """查知识库：不碰数据库，只查离线建好的 docs/kb/index.json。
+
+    注意这里不用 user_id —— 知识库对所有人一样，是"公共常识"。
+    """
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return {"error": "query 不能为空"}
+
+    # 同一个问题在一次对话里被反复问（模型换着说法试）时会重复算，缓存一下
+    if query in _KB_CALL_CACHE:
+        return _KB_CALL_CACHE[query]
+
+    hits = kb_service.search(query, top_k=3, max_per_page=2)
+    if not hits:
+        result = {
+            "query": query,
+            "count": 0,
+            "text": "",
+            "note": "知识库没有匹配内容。直接告诉用户'资料里没查到'，不要凭印象给阈值，也不要反复换关键词查",
+        }
+    else:
+        result = {
+            "query": query,
+            "count": len(hits),
+            "text": kb_service.build_block(hits, max_chars=1800),
+            "note": (
+                "证据等级：strong > moderate > limited > weak，contested 表示资料里有分歧。"
+                "如果这段内容里没有用户问的那个具体数字，就照实说'资料里没给这个数'，"
+                "最多再换一次说法，不要连续查三次以上"
+            ),
+        }
+
+    if len(_KB_CALL_CACHE) < 200:
+        _KB_CALL_CACHE[query] = result
+    return result
+
+
 _TOOL_FUNCS = {
     "list_recent_runs": _tool_list_recent_runs,
     "get_run_detail": _tool_get_run_detail,
     "get_daily_health": _tool_get_daily_health,
     "get_week_summary": _tool_get_week_summary,
     "get_my_profile": _tool_get_my_profile,
+    "search_kb": _tool_search_kb,
 }
 
 
@@ -273,6 +350,64 @@ async def save_message(db: AsyncSession, user: User, session_key: str, role: str
     return message
 
 
+async def list_sessions(db: AsyncSession, user: User, limit: int = 20) -> list[dict]:
+    """列出"我"聊过的会话（新的在前），前端靠它拿到所有 session_key。
+
+    为什么需要它：`GET /ai/chat/{session_key}` 得先知道 key，
+    而 key 只在聊天响应里出现过一次 —— 关掉页面就找不回来了。
+    所以必须有个"会话列表"，否则前端没法做历史列表。
+
+    做法：先按 session_key 分组算条数和首尾消息 id，再把这两条消息取出来当标题和预览。
+    只用两条 SQL，不随消息数量变慢（每条会话最多取 2 条消息）。
+    """
+    rows = (
+        await db.execute(
+            select(
+                ChatMessage.session_key,
+                func.count().label("total"),
+                func.min(ChatMessage.id).label("first_id"),
+                func.max(ChatMessage.id).label("last_id"),
+            )
+            .where(ChatMessage.user_id == user.id)
+            .group_by(ChatMessage.session_key)
+            .order_by(func.max(ChatMessage.id).desc())
+            .limit(limit)
+        )
+    ).all()
+    if not rows:
+        return []
+
+    ids: list[int] = []
+    for row in rows:
+        ids.extend([row.first_id, row.last_id])
+    messages = (
+        await db.execute(select(ChatMessage).where(ChatMessage.id.in_(set(ids))))
+    ).scalars().all()
+    by_id = {message.id: message for message in messages}
+
+    sessions: list[dict] = []
+    for row in rows:
+        first = by_id.get(row.first_id)
+        last = by_id.get(row.last_id)
+        title = (first.content if first else "").strip().replace("\n", " ")
+        if len(title) > 30:
+            title = title[:30] + "…"
+        preview = (last.content if last else "").strip().replace("\n", " ")
+        if len(preview) > 60:
+            preview = preview[:60] + "…"
+        sessions.append(
+            {
+                "session_key": row.session_key,
+                "total": int(row.total),
+                "title": title,
+                "last_message": preview,
+                "last_role": last.role if last else "",
+                "updated_at": last.created_at if last else None,
+            }
+        )
+    return sessions
+
+
 async def chat(db: AsyncSession, user: User, question: str, session_key: str | None = None) -> dict:
     """问一句，可能触发多轮工具调用，最后返回回答。
 
@@ -287,7 +422,17 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
 
     # ① 把人说过的话捞出来，接在这轮的提问前面
     history = await load_history(db, user, session_key)
-    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    # 常驻一小段"禁区清单"（知识库第 7 节）：不占多少 token，但能挡掉最常见的错话。
+    # 只带 900 字符 —— 这段每轮都要重发，太长会在多轮工具调用里持续放大成本
+    system_content = (
+        SYSTEM_PROMPT_BASE + SYSTEM_PROMPT_KB if settings.kb_enabled else SYSTEM_PROMPT_BASE
+    )
+    guard = kb_service.notes_block(None, max_chars=900)
+    if guard:
+        system_content += "\n下面是跑步知识库里明确说'不能这么说'的清单，回答时别踩：\n" + guard
+
+    messages: list[dict] = [{"role": "system", "content": system_content}]
     for row in history:
         messages.append({"role": row.role, "content": row.content})
     messages.append({"role": "user", "content": question})
@@ -300,10 +445,13 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
     usage_total: dict = {}
     answer = ""
     rounds = 0
+    # 知识库最多查 2 次：实测模型会为了找一个"知识库本来就没有的数字"连查 3~4 轮，
+    # 每轮都要把整段对话重发一遍（一轮上万 token），必须硬拦
+    kb_calls = 0
 
     for round_index in range(1, MAX_ROUNDS + 1):
         rounds = round_index
-        message, usage = await llm_client.chat_with_tools(messages, TOOLS)
+        message, usage = await llm_client.chat_with_tools(messages, active_tools())
         for key, value in (usage or {}).items():
             if isinstance(value, int):
                 usage_total[key] = usage_total.get(key, 0) + value
@@ -329,6 +477,26 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
                 args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
             except ValueError:
                 args = {}
+
+            if name == "search_kb":
+                kb_calls += 1
+                if kb_calls > 2:
+                    result = {
+                        "error": (
+                            "知识库这次已经查过 2 次了。不要再查，直接用上面查到的内容回答；"
+                            "如果确实没有那个数字，就照实说'资料里没给这个数'"
+                        )
+                    }
+                    tool_trace.append({"name": name, "args": args, "blocked": True})
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id"),
+                            "content": json.dumps(result, ensure_ascii=False),
+                        }
+                    )
+                    continue
+
             result = await run_tool(db, user, name, args)
             tool_trace.append({"name": name, "args": args})
             messages.append(

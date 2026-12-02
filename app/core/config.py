@@ -11,6 +11,14 @@ DEFAULT_DB_FILE = APP_DIR / "db" / "dbForRun.db"
 # 高驰 FIT 原件存放目录
 FIT_DIR = APP_DIR / "data" / "fit"
 
+# 跑步知识库：所有生成物统一放在 docs/kb/ 下
+#   index.json      = 切片索引（scripts/build_kb_index.py 生成，检索时读它）
+#   coach_notes.md  = 蒸馏出的"判定标准表"（拼进提示词，不用检索就能用）
+ROOT_DIR = APP_DIR.parent
+KB_DIR = ROOT_DIR / "docs" / "kb"
+KB_INDEX_FILE = KB_DIR / "index.json"
+KB_NOTES_FILE = KB_DIR / "coach_notes.md"
+
 # JWT 密钥的"开发占位符"。
 DEV_JWT_SECRET = "dev-only-please-change-this-secret"
 
@@ -81,6 +89,10 @@ class Settings(BaseSettings):
 
     # 跨域
     cors_origins: str = "*"
+
+    # 跑步知识库开关：关掉以后提示词里不再拼"判定标准"，聊天也不再给 search_kb 工具。
+    # 留这个开关是为了做 A/B 对比——同一道题关掉前后各问一次，就能看出知识库到底有没有用。
+    kb_enabled: bool = True
 
     @property
     def cors_origin_list(self) -> list[str]:

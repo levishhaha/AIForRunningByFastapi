@@ -17,7 +17,13 @@ from app.core.config import settings
 from app.db.session import AsyncSessionLocal, get_db
 from app.models.chat_message import ChatMessage
 from app.models.user import User
-from app.schemas.chat import ChatHistoryOut, ChatMessageOut, ChatRequest
+from app.schemas.chat import (
+    ChatHistoryOut,
+    ChatMessageOut,
+    ChatRequest,
+    ChatSessionListOut,
+    ChatSessionOut,
+)
 from app.services import ai_service, chat_service, llm_client
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -351,6 +357,25 @@ async def ai_chat(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return result
+
+
+'''我的会话列表（前端做历史列表用：这里才拿得到 session_key）'''
+@router.get(
+    "/chat/sessions",
+    status_code=status.HTTP_200_OK,
+    response_model=ChatSessionListOut,
+    summary="AI 聊天：会话列表（含 session_key）",
+)
+async def ai_chat_sessions(
+    limit: int = Query(20, ge=1, le=100, description="最多返回几个会话"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChatSessionListOut:
+    rows = await chat_service.list_sessions(db, current_user, limit=limit)
+    return ChatSessionListOut(
+        total=len(rows),
+        items=[ChatSessionOut(**row) for row in rows],
+    )
 
 
 '''看某个会话之前的聊天记录（换手机 / 重新打开页面要用）'''

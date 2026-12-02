@@ -18,26 +18,29 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.activity import Activity
 from app.models.activity_lap import ActivityLap
 from app.models.activity_stream import ActivityStream
 from app.models.ai_report import AiReport
 from app.models.daily_metrics import DailyMetric
 from app.models.user import User, UserProfile
-from app.services import feature_service
+from app.services import feature_service, kb_service
 
 logger = logging.getLogger(__name__)
 
 # 提示词版本号：改了提示词就把它 +1，这样以后能知道"这条分析是哪个版本问出来的"
-PROMPT_VERSION = "run-v1"
+PROMPT_VERSION = "run-v2"
 # 结构化输出的版本号单独一个：这样"文字版"和"JSON 版"的缓存互不干扰
-PROMPT_VERSION_JSON = "run-json-v1"
+PROMPT_VERSION_JSON = "run-json-v2"
 
 PROMPT_RUN = """你是专业跑步教练。请基于下面的数据给出分析，要求：
 1. 先说结论（1~2 句），再说依据（引用具体数字）
 2. 指出最值得改进的 1~2 个点，给出下一次可执行的具体建议
 3. 数据里没有的东西不要猜；如果 gaps 里有缺项，明确说"因缺少X，这部分无法判断"
-4. 不要复述数据，不要超过 300 字"""
+4. standards 字段是跑步知识库给出的判定标准，判断"快不快/高不高/是否异常"必须以它为准；
+   标准说"资料未给出"的，就说"这个指标没有公认阈值"，不要自己编一个数
+5. 不要复述数据，不要超过 300 字"""
 
 PROMPT_RUN_JSON = """你是专业跑步教练。请只输出一个 JSON 对象，不要输出任何 JSON 之外的文字（不要 markdown 代码块，不要前后解释）。结构必须是这样：
 {
@@ -56,7 +59,8 @@ PROMPT_RUN_JSON = """你是专业跑步教练。请只输出一个 JSON 对象�
 3. charts 只能从这两个里选：{"type":"pace_curve","activity_id":<本条活动id>}、{"type":"hr_curve","activity_id":<本条活动id>}
 4. gaps 写清楚哪些判断因为缺数据做不了（数据里 gaps 字段已有的照抄）
 5. confidence 只能是 high / medium / low：数据越全、越贴合，才越高
-6. next 里 type 只能是：easy_run（轻松跑）/ tempo（节奏跑）/ interval（间歇）/ rest（休息）"""
+6. next 里 type 只能是：easy_run（轻松跑）/ tempo（节奏跑）/ interval（间歇）/ rest（休息）
+7. standards 是知识库的判定标准，判断高低快慢要依据它；标准写"资料未给出"的，不许自己编阈值"""
 
 PROMPT_WEEK = """你是专业跑步教练。请基于这一周的数据做周复盘，要求：
 1. 先用一句话说这一周的总体情况（练得够不够、累不累）
@@ -224,9 +228,47 @@ async def build_run_payload(
         else {}
     )
 
+    # ---- 判定标准：按"这次数据里实际有哪些指标"从知识库里挑几节 ----
+    # 为什么不用 search()：这里没有人提问，只有一堆数字；而阈值是每次都要用的，
+    # 检索每次未必命中同一篇，判断就会飘。所以用蒸馏出来的固定表。
+    signals: list[str] = []
+    for field in (
+        "hr_drift_pct",
+        "pace_cv_pct",
+        "pace_fade_pct",
+        "cadence_fade_pct",
+        "intensity_hr_pct",
+        "intensity_pace_pct",
+        "trimp",
+        "efficiency_factor",
+        "split_range_s",
+        "stance_time_fade_pct",
+        "recovery_hours",
+    ):
+        if getattr(activity, field, None) is not None:
+            signals.append(field)
+    if activity.avg_hr is not None:
+        signals.append("avg_hr")
+    if activity.avg_pace_s is not None:
+        signals.append("avg_pace_s")
+    if activity.avg_cadence is not None:
+        signals.append("avg_cadence")
+    if activity.training_load is not None:
+        signals.append("training_load")
+    for field in ("sleep_total_min", "hrv_avg", "resting_hr"):
+        if body.get(field) is not None:
+            signals.append(field)
+    if body.get("acwr") is not None:
+        signals.append("acwr")
+
+    standards = kb_service.notes_block(signals)
+    if not standards and settings.kb_enabled:
+        gaps.append("知识库判定标准还没蒸馏（缺 docs/kb/coach_notes.md）")
+
     return {
         "prompt_version": PROMPT_VERSION,
         "prompt": PROMPT_RUN,
+        "standards": standards,
         "me": me,
         "run": {
             "date": today.isoformat(),
@@ -326,6 +368,9 @@ async def build_week_payload(db: AsyncSession, user: User, days: int = 7) -> dic
     return {
         "prompt_version": "week-v1",
         "prompt": PROMPT_WEEK,
+        "standards": kb_service.notes_block(
+            ["acwr", "trimp", "training_load", "sleep_total_min", "hrv_avg", "resting_hr"]
+        ),
         "period": {"start": start.isoformat(), "end": end.isoformat(), "days": days},
         "summary": {
             "run_count": len(runs),
@@ -380,6 +425,9 @@ async def build_today_payload(db: AsyncSession, user: User) -> dict:
     return {
         "prompt_version": "today-v1",
         "prompt": PROMPT_TODAY,
+        "standards": kb_service.notes_block(
+            ["acwr", "recovery_hours", "sleep_total_min", "hrv_avg", "resting_hr"]
+        ),
         "today": today.isoformat(),
         "body": [
             {

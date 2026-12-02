@@ -29,3 +29,19 @@ class ChatHistoryOut(BaseModel):
     session_key: str
     total: int
     items: list[ChatMessageOut]
+
+
+'''一个会话的摘要（会话列表页用：前端靠它拿到所有 session_key）'''
+class ChatSessionOut(BaseModel):
+    session_key: str = Field(description="会话标识，拿它去 GET /ai/chat/{session_key} 看完整记录")
+    total: int = Field(0, description="这个会话有多少条消息（一问一答算 2 条）")
+    title: str = Field("", description="会话标题：取第一条用户提问，太长会截断")
+    last_message: str = Field("", description="最后一条消息的内容（截断过），列表页当预览用")
+    last_role: str = Field("", description="最后一条是谁说的：user 或 assistant")
+    updated_at: datetime | None = Field(None, description="最后一条消息的时间")
+
+
+'''会话列表'''
+class ChatSessionListOut(BaseModel):
+    total: int
+    items: list[ChatSessionOut]
