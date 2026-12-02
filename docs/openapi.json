@@ -1319,7 +1319,110 @@
         }
       }
     },
+    "/ai/chat/delete": {
+      "post": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "AI 聊天：删除会话（支持批量）",
+        "operationId": "ai_chat_delete_ai_chat_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatDeleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatDeleteResultOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/ai/chat/{session_key}": {
+      "patch": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "AI 聊天：改会话标题",
+        "operationId": "ai_chat_rename_ai_chat__session_key__patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "session_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRenameRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Ai Chat Rename Ai Chat  Session Key  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "get": {
         "tags": [
           "ai"
@@ -1838,6 +1941,39 @@
         ],
         "title": "CaptchaRequest"
       },
+      "ChatDeleteRequest": {
+        "properties": {
+          "session_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Session Keys",
+            "description": "要删的会话标识，可以一次传多个（最多 50 个）"
+          }
+        },
+        "type": "object",
+        "required": [
+          "session_keys"
+        ],
+        "title": "ChatDeleteRequest"
+      },
+      "ChatDeleteResultOut": {
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted",
+            "description": "真的删掉了几个（传了不存在的 key 不会算进去）"
+          }
+        },
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "title": "ChatDeleteResultOut"
+      },
       "ChatHistoryOut": {
         "properties": {
           "session_key": {
@@ -1892,6 +2028,22 @@
           "created_at"
         ],
         "title": "ChatMessageOut"
+      },
+      "ChatRenameRequest": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 30,
+            "minLength": 1,
+            "title": "Title",
+            "description": "新标题，最多 30 字"
+          }
+        },
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "ChatRenameRequest"
       },
       "ChatRequest": {
         "properties": {
@@ -1950,17 +2102,23 @@
             "title": "Session Key",
             "description": "会话标识，拿它去 GET /ai/chat/{session_key} 看完整记录"
           },
-          "total": {
-            "type": "integer",
-            "title": "Total",
-            "description": "这个会话有多少条消息（一问一答算 2 条）",
-            "default": 0
-          },
           "title": {
             "type": "string",
             "title": "Title",
             "description": "会话标题：取第一条用户提问，太长会截断",
             "default": ""
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "description": "对话概要（每 12 条消息重写一次，≤300 字）；空表示还没攒够",
+            "default": ""
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total",
+            "description": "这个会话有多少条消息（一问一答算 2 条）",
+            "default": 0
           },
           "last_message": {
             "type": "string",
@@ -1974,6 +2132,32 @@
             "description": "最后一条是谁说的：user 或 assistant",
             "default": ""
           },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At",
+            "description": "第一句对话的时间"
+          },
+          "ended_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ended At",
+            "description": "最后一句对话的时间"
+          },
           "updated_at": {
             "anyOf": [
               {
@@ -1985,7 +2169,7 @@
               }
             ],
             "title": "Updated At",
-            "description": "最后一条消息的时间"
+            "description": "最后一条消息的时间（和 ended_at 一样，留着兼容旧前端）"
           }
         },
         "type": "object",

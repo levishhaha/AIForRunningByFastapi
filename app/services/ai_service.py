@@ -26,11 +26,13 @@ from app.models.ai_report import AiReport
 from app.models.daily_metrics import DailyMetric
 from app.models.user import User, UserProfile
 from app.services import feature_service, kb_service
+from app.services.format_rules import FORMAT_RULES
 
 logger = logging.getLogger(__name__)
 
 # 提示词版本号：改了提示词就把它 +1，这样以后能知道"这条分析是哪个版本问出来的"
-PROMPT_VERSION = "run-v2"
+# run-v3：加入了统一的回答排版规范（app/services/format_rules.py），前端按那套标记渲染
+PROMPT_VERSION = "run-v3"
 # 结构化输出的版本号单独一个：这样"文字版"和"JSON 版"的缓存互不干扰
 PROMPT_VERSION_JSON = "run-json-v2"
 
@@ -40,7 +42,7 @@ PROMPT_RUN = """你是专业跑步教练。请基于下面的数据给出分析�
 3. 数据里没有的东西不要猜；如果 gaps 里有缺项，明确说"因缺少X，这部分无法判断"
 4. standards 字段是跑步知识库给出的判定标准，判断"快不快/高不高/是否异常"必须以它为准；
    标准说"资料未给出"的，就说"这个指标没有公认阈值"，不要自己编一个数
-5. 不要复述数据，不要超过 300 字"""
+5. 不要复述数据，不要超过 300 字""" + FORMAT_RULES
 
 PROMPT_RUN_JSON = """你是专业跑步教练。请只输出一个 JSON 对象，不要输出任何 JSON 之外的文字（不要 markdown 代码块，不要前后解释）。结构必须是这样：
 {
@@ -67,13 +69,13 @@ PROMPT_WEEK = """你是专业跑步教练。请基于这一周的数据做周复
 2. 指出负荷变化是否合理（看 acwr 和短期/长期负荷），有风险要直说
 3. 结合睡眠和 HRV 判断恢复情况
 4. 给出下周的 1~2 条具体建议（跑什么、跑多少）
-5. gaps 里缺的数据不要编，明确说无法判断；不要超过 400 字"""
+5. gaps 里缺的数据不要编，明确说无法判断；不要超过 400 字""" + FORMAT_RULES
 
 PROMPT_TODAY = """你是专业跑步教练。用户现在问你"今天该练还是该歇"。请基于数据回答：
 1. 第一句直接给结论：建议训练 / 建议轻松跑 / 建议休息
 2. 用 2~3 个数字说明理由（HRV、静息心率、恢复百分比、最近负荷）
 3. 如果建议训练，说清强度和大概距离；如果建议休息，说什么情况下可以改成慢跑
-4. gaps 里有缺项就说明判断受限；不要超过 200 字"""
+4. gaps 里有缺项就说明判断受限；不要超过 200 字""" + FORMAT_RULES
 
 
 '''把小数点收一收，省 token（也更好看）'''

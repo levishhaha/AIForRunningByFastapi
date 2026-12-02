@@ -42,7 +42,7 @@ app/
 ├─ main.py          # 入口：创建 app、挂路由、启动时建表
 ├─ core/config.py   # 全局配置（数据库、开关、连接池）
 ├─ db/              # 异步引擎、Session、建表
-├─ models/          # 表结构定义（user、activity、daily_metrics、ai_report…）
+├─ models/          # 表结构定义（user、activity、daily_metrics、ai_report、chat_session…）
 ├─ schemas/         # 接口进出参校验
 ├─ services/        # 业务逻辑（高驰同步、特征计算、AI 分析、聊天）
 ├─ api/             # 路由（users、coros、ai）

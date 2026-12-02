@@ -17,20 +17,24 @@
     - 只能读，不能写（不能改数据、不能删数据）
     - get_run_detail 内部按 user_id 过滤，问别人的活动拿到的是"不存在"
 """
+import asyncio
 import json
 import logging
 import uuid
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.session import AsyncSessionLocal
 from app.models.activity import Activity
 from app.models.chat_message import ChatMessage
+from app.models.chat_session import ChatSession
 from app.models.daily_metrics import DailyMetric
 from app.models.user import User, UserProfile
 from app.core.config import settings
 from app.services import ai_service, kb_service, llm_client
+from app.services.format_rules import FORMAT_RULES, sanitize_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +44,16 @@ MAX_ROUNDS = 4
 HISTORY_LIMIT = 12
 # 用户一句话最长多少字（超了直接截断，避免有人灌垃圾）
 MAX_QUESTION_CHARS = 500
+# 攒够多少条"还没进摘要"的消息就重写一次摘要（12 条 = 6 个来回）
+SUMMARY_TRIGGER_MESSAGES = 12
+# 摘要的长度上限（字）。100 字写不下具体数字，300 字才够放"目标/已确认/注意"三段
+SUMMARY_MAX_CHARS = 300
 
 # 知识库查询结果的小缓存（同一个问题在一次进程里只算一次；200 条封顶，防止无限涨）
 _KB_CALL_CACHE: dict[str, dict] = {}
+
+# 后台摘要任务的引用。不存起来的话任务可能被垃圾回收提前收走
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 SYSTEM_PROMPT_BASE = """你是一位专业跑步教练，叫"教练"。说话务实、直接、不吹捧。
 规矩：
@@ -51,9 +62,9 @@ SYSTEM_PROMPT_BASE = """你是一位专业跑步教练，叫"教练"。说话务
    没查过就先调工具；工具也没有的，直接说"这个数据我这边没有"，**绝对不许编**
 3. 用户提到具体活动 id、或让你点评某一次跑步 → 必须先调用 get_run_detail 查，不许凭空说
 4. 用户问"今天该练啥""明天跑多少"这类问题，给具体数字（距离 km、配速秒/公里、心率上限）
-5. 回答用中文，控制在 250 字以内，不要用表格
+5. 回答用中文，篇幅尽量控制在 300 字以内（表格、列表本身不计入字数）
 6. 如果用户的诉求有风险（带伤训练、连续高强度、明显超量），先提醒再给建议
-"""
+""" + FORMAT_RULES
 
 # 知识库相关规矩：开关关掉时这两条不拼进去（那时候也没有 search_kb 工具）
 SYSTEM_PROMPT_KB = """7. 凡是"正常吗""该多少""这样行不行"这类**判断标准**的问题（心率区间、配速区间、周跑量涨幅、
@@ -357,55 +368,434 @@ async def list_sessions(db: AsyncSession, user: User, limit: int = 20) -> list[d
     而 key 只在聊天响应里出现过一次 —— 关掉页面就找不回来了。
     所以必须有个"会话列表"，否则前端没法做历史列表。
 
-    做法：先按 session_key 分组算条数和首尾消息 id，再把这两条消息取出来当标题和预览。
-    只用两条 SQL，不随消息数量变慢（每条会话最多取 2 条消息）。
+    现在从 `chat_session` 表直接查（标题/摘要/起止时间都在表里），
+    再补一次"每个会话最后说了什么"当预览：一条 group by 拿每组最大 id，
+    再一条按 id 取内容 —— 总共 2 条 SQL，不随消息数量变慢。
+    """
+    sessions = (
+        await db.execute(
+            select(ChatSession)
+            .where(ChatSession.user_id == user.id)
+            .order_by(ChatSession.ended_at.desc().nullslast(), ChatSession.id.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    if not sessions:
+        return []
+
+    keys = [row.session_key for row in sessions]
+    last_ids = dict(
+        (
+            await db.execute(
+                select(ChatMessage.session_key, func.max(ChatMessage.id))
+                .where(ChatMessage.user_id == user.id, ChatMessage.session_key.in_(keys))
+                .group_by(ChatMessage.session_key)
+            )
+        ).all()
+    )
+    last_messages = (
+        await db.execute(select(ChatMessage).where(ChatMessage.id.in_(set(last_ids.values()))))
+    ).scalars().all()
+    by_id = {message.id: message for message in last_messages}
+
+    def _clip(text: str, size: int) -> str:
+        text = (text or "").strip().replace("\n", " ")
+        return text[:size] + "…" if len(text) > size else text
+
+    items: list[dict] = []
+    for row in sessions:
+        last = by_id.get(last_ids.get(row.session_key))
+        items.append(
+            {
+                "session_key": row.session_key,
+                "title": row.title or _clip(last.content, 30) if last else row.title,
+                "summary": row.summary or "",
+                "total": int(row.message_count),
+                "last_message": _clip(last.content, 60) if last else "",
+                "last_role": last.role if last else "",
+                "started_at": row.started_at,
+                "ended_at": row.ended_at,
+                "updated_at": last.created_at if last else row.updated_at,
+            }
+        )
+    return items
+
+
+# ---------------- 会话表 + 摘要（长期记忆） ----------------
+
+async def get_or_create_session(db: AsyncSession, user: User, session_key: str) -> ChatSession:
+    """拿到这个 key 的会话行；第一次聊就新建一行。"""
+    session = (
+        await db.execute(
+            select(ChatSession).where(
+                ChatSession.user_id == user.id, ChatSession.session_key == session_key
+            )
+        )
+    ).scalar_one_or_none()
+    if session is not None:
+        return session
+
+    session = ChatSession(
+        user_id=user.id,
+        session_key=session_key,
+        title="",
+        summary="",
+        summarized_upto_id=0,
+        message_count=0,
+        started_at=datetime.now(),
+        ended_at=datetime.now(),
+    )
+    db.add(session)
+    await db.commit()
+    await db.refresh(session)
+    return session
+
+
+async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatSession:
+    """重算条数和起止时间、补标题。
+
+    为什么不"加一"而是重算：重算永远对，不用怕中途抛异常导致计数飘。
+    一次聚合查询，代价很小。
+    """
+    total, first_id, last_id, first_at, last_at = (
+        await db.execute(
+            select(
+                func.count(),
+                func.min(ChatMessage.id),
+                func.max(ChatMessage.id),
+                func.min(ChatMessage.created_at),
+                func.max(ChatMessage.created_at),
+            ).where(
+                ChatMessage.user_id == session.user_id,
+                ChatMessage.session_key == session.session_key,
+            )
+        )
+    ).one()
+
+    session.message_count = int(total or 0)
+    if first_at:
+        session.started_at = first_at
+    if last_at:
+        session.ended_at = last_at
+
+    # 标题：只在"用户没自己改过"的时候由系统写
+    #   auto   = 截取第一句提问（先保证列表里不空着）
+    #   ai     = 第一次回答后用模型概括（更好看，见 generate_title）
+    #   manual = 用户自己改的，谁都不许覆盖
+    if session.title_source not in ("manual", "ai") and first_id:
+        first_user = (
+            await db.execute(
+                select(ChatMessage)
+                .where(
+                    ChatMessage.user_id == session.user_id,
+                    ChatMessage.session_key == session.session_key,
+                    ChatMessage.role == "user",
+                )
+                .order_by(ChatMessage.id.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        text = (first_user.content if first_user else "").strip().replace("\n", " ")
+        if text:
+            if not session.title:
+                session.title = text[:30] + ("…" if len(text) > 30 else "")
+            if session.title_source != "ai":
+                session.title_source = "auto"
+
+    await db.commit()
+    await db.refresh(session)
+    return session
+
+
+async def count_pending_messages(db: AsyncSession, session: ChatSession) -> int:
+    """有多少条消息还没进摘要（id 大于水位线）。"""
+    return int(
+        (
+            await db.execute(
+                select(func.count()).where(
+                    ChatMessage.user_id == session.user_id,
+                    ChatMessage.session_key == session.session_key,
+                    ChatMessage.id > session.summarized_upto_id,
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+
+
+SUMMARY_SYSTEM_PROMPT = (
+    "你负责把一段长对话压缩成一段短摘要。只输出摘要本身，不要解释、不要客套、不要 markdown 标题。"
+)
+
+
+def _build_summary_prompt(old_summary: str, rows: list[ChatMessage]) -> str:
+    transcript = "\n".join(
+        f"{'用户' if row.role == 'user' else '教练'}：{row.content}" for row in rows
+    )
+    return f"""下面是【旧摘要】和【最近这段新对话】。请把两者合并，重写成一段新的摘要。
+
+【旧摘要】
+{old_summary or "（还没有摘要，这是第一次总结）"}
+
+【新对话】
+{transcript}
+
+要求：
+1. 不超过 {SUMMARY_MAX_CHARS} 字，用三行，按顺序写：
+   目标：用户想达成什么、时间线、比赛日期
+   已确认：已经讨论出的结论、具体数值（配速/距离/心率/周跑量）
+   注意：身体状况、伤病、忌口、情绪、明确说"不要"的东西
+2. 具体数字必须保留，不要写成"提高了配速"这种没信息量的话
+3. 过时或已被推翻的内容丢掉，不要全都留着
+4. 只输出这三行摘要"""
+
+
+async def summarize_session(db: AsyncSession, session: ChatSession) -> bool:
+    """把"还没进摘要"的消息压进 summary（滚动重写）。
+
+    返回是否真的写了。
+    失败不抛异常：摘要只是锦上添花，不能因为它让聊天报错；
+    水位线不动，下次聊完会自然重试。
     """
     rows = (
         await db.execute(
-            select(
-                ChatMessage.session_key,
-                func.count().label("total"),
-                func.min(ChatMessage.id).label("first_id"),
-                func.max(ChatMessage.id).label("last_id"),
+            select(ChatMessage)
+            .where(
+                ChatMessage.user_id == session.user_id,
+                ChatMessage.session_key == session.session_key,
+                ChatMessage.id > session.summarized_upto_id,
             )
-            .where(ChatMessage.user_id == user.id)
-            .group_by(ChatMessage.session_key)
-            .order_by(func.max(ChatMessage.id).desc())
-            .limit(limit)
+            .order_by(ChatMessage.id.asc())
+            .limit(60)
         )
-    ).all()
-    if not rows:
-        return []
-
-    ids: list[int] = []
-    for row in rows:
-        ids.extend([row.first_id, row.last_id])
-    messages = (
-        await db.execute(select(ChatMessage).where(ChatMessage.id.in_(set(ids))))
     ).scalars().all()
-    by_id = {message.id: message for message in messages}
+    if not rows:
+        return False
 
-    sessions: list[dict] = []
-    for row in rows:
-        first = by_id.get(row.first_id)
-        last = by_id.get(row.last_id)
-        title = (first.content if first else "").strip().replace("\n", " ")
-        if len(title) > 30:
-            title = title[:30] + "…"
-        preview = (last.content if last else "").strip().replace("\n", " ")
-        if len(preview) > 60:
-            preview = preview[:60] + "…"
-        sessions.append(
-            {
-                "session_key": row.session_key,
-                "total": int(row.total),
-                "title": title,
-                "last_message": preview,
-                "last_role": last.role if last else "",
-                "updated_at": last.created_at if last else None,
-            }
+    try:
+        answer, usage = await llm_client.chat(
+            [
+                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+                {"role": "user", "content": _build_summary_prompt(session.summary, list(rows))},
+            ],
+            temperature=0.2,
         )
-    return sessions
+    except Exception:
+        logger.exception("会话摘要生成失败（下次聊完自动重试）：session=%s", session.session_key)
+        return False
+
+    text = (answer or "").strip()
+    if not text:
+        logger.warning("会话摘要为空，跳过：session=%s", session.session_key)
+        return False
+
+    session.summary = text[: SUMMARY_MAX_CHARS * 2]  # 防模型跑飞，留一倍余量
+    session.summarized_upto_id = rows[-1].id
+    await db.commit()
+    logger.info(
+        "会话摘要已更新：session=%s 水位线=%s 用量=%s",
+        session.session_key,
+        session.summarized_upto_id,
+        usage,
+    )
+    return True
+
+
+async def maybe_summarize(db: AsyncSession, user: User, session: ChatSession) -> bool:
+    """够 12 条没进摘要的消息就重写一次。返回是否写了。"""
+    if await count_pending_messages(db, session) < SUMMARY_TRIGGER_MESSAGES:
+        return False
+    return await summarize_session(db, session)
+
+
+async def _summarize_job(user_id: int, session_key: str) -> None:
+    """后台任务：自己开一个数据库会话（原来那个请求结束了就关了）。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            user = await db.get(User, user_id)
+            if user is None:
+                return
+            session = (
+                await db.execute(
+                    select(ChatSession).where(
+                        ChatSession.user_id == user_id, ChatSession.session_key == session_key
+                    )
+                )
+            ).scalar_one_or_none()
+            if session is None:
+                return
+            await maybe_summarize(db, user, session)
+    except Exception:
+        logger.exception("后台摘要任务失败：user=%s session=%s", user_id, session_key)
+
+
+def spawn_summarize(user_id: int, session_key: str) -> None:
+    """丢到后台去总结，不拖慢这次回答。
+
+    为什么不 await：总结要 1~3 秒、多花一次调用，用户没义务等它。
+    为什么失败也能接受：水位线没动，下次聊完会再来一次。
+    """
+    task = asyncio.create_task(_summarize_job(user_id, session_key))
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+# ---------------- 标题：改 / 自动生成 / 删除会话 ----------------
+
+TITLE_MAX_CHARS = 30
+TITLE_SYSTEM_PROMPT = (
+    "你的任务是把一段对话概括成一个短标题。只输出标题本身：不要引号、不要句号、"
+    "不要'关于…'这类前缀，不要解释。"
+)
+
+
+def _clean_title(raw: str) -> str:
+    """把模型输出清成"能直接显示"的标题。"""
+    text = (raw or "").strip()
+    # 去掉常见的包装：引号、书名号、markdown 加粗、末尾句号
+    for junk in ('"', "'", "“", "”", "‘", "’", "《", "》", "**", "`", "标题：", "标题:"):
+        text = text.replace(junk, "")
+    text = text.strip().strip("。.！!？?、,，；;：:")
+    text = text.splitlines()[0].strip() if text else ""
+    return text[:TITLE_MAX_CHARS]
+
+
+async def generate_title(db: AsyncSession, session: ChatSession) -> bool:
+    """用第一次问答生成一个概括型标题（B 方案：第一次回答后就生成）。
+
+    只花一次很小的调用（几百 token）。规则：
+        - 用户自己改过标题 → 不动
+        - 已经有 ai 标题 → 不重复生成
+    """
+    if session.title_source in ("manual", "ai"):
+        return False
+
+    rows = (
+        await db.execute(
+            select(ChatMessage)
+            .where(
+                ChatMessage.user_id == session.user_id,
+                ChatMessage.session_key == session.session_key,
+            )
+            .order_by(ChatMessage.id.asc())
+            .limit(2)
+        )
+    ).scalars().all()
+    if len(rows) < 2:
+        return False
+
+    transcript = "\n".join(
+        f"{'用户' if row.role == 'user' else '教练'}：{row.content[:300]}" for row in rows
+    )
+    try:
+        answer, _usage = await llm_client.chat(
+            [
+                {"role": "system", "content": TITLE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"这段对话讲的是什么？用不超过 12 个字概括：\n\n{transcript}",
+                },
+            ],
+            temperature=0.2,
+        )
+    except Exception:
+        logger.exception("会话标题生成失败（保留原话标题）：session=%s", session.session_key)
+        return False
+
+    title = _clean_title(answer)
+    if not title:
+        return False
+
+    # 生成期间用户可能已经手动改过标题，重新读一次再判断，避免覆盖他的手改
+    await db.refresh(session)
+    if session.title_source == "manual":
+        return False
+
+    session.title = title
+    session.title_source = "ai"
+    await db.commit()
+    logger.info("会话标题已生成：session=%s 标题=%s", session.session_key, title)
+    return True
+
+
+async def _title_job(user_id: int, session_key: str) -> None:
+    """后台任务：生成标题。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            session = (
+                await db.execute(
+                    select(ChatSession).where(
+                        ChatSession.user_id == user_id, ChatSession.session_key == session_key
+                    )
+                )
+            ).scalar_one_or_none()
+            if session is None:
+                return
+            await generate_title(db, session)
+    except Exception:
+        logger.exception("后台标题任务失败：user=%s session=%s", user_id, session_key)
+
+
+def spawn_title(user_id: int, session_key: str) -> None:
+    """丢到后台生成标题，不让用户等。"""
+    task = asyncio.create_task(_title_job(user_id, session_key))
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def rename_session(db: AsyncSession, user: User, session_key: str, title: str) -> ChatSession | None:
+    """改标题。改完标成 manual，以后自动生成不会再覆盖。"""
+    session = (
+        await db.execute(
+            select(ChatSession).where(
+                ChatSession.user_id == user.id, ChatSession.session_key == session_key
+            )
+        )
+    ).scalar_one_or_none()
+    if session is None:
+        return None
+
+    session.title = title.strip()[:TITLE_MAX_CHARS]
+    session.title_source = "manual"
+    await db.commit()
+    await db.refresh(session)
+    return session
+
+
+async def delete_sessions(db: AsyncSession, user: User, session_keys: list[str]) -> int:
+    """批量删会话（连同里面的消息）。返回真的删了几个会话。
+
+    注意两份数据都要删：chat_session（列表里的那条）+ chat_message（对话内容）。
+    只删表不删消息 → 消息变孤儿，列表里看不到但还占空间。
+    只能删自己的：where 里永远带 user_id。
+    """
+    keys = [key.strip() for key in session_keys if key and key.strip()]
+    if not keys:
+        return 0
+
+    found = (
+        await db.execute(
+            select(ChatSession.session_key).where(
+                ChatSession.user_id == user.id, ChatSession.session_key.in_(keys)
+            )
+        )
+    ).scalars().all()
+    if not found:
+        return 0
+
+    await db.execute(
+        delete(ChatMessage).where(
+            ChatMessage.user_id == user.id, ChatMessage.session_key.in_(found)
+        )
+    )
+    await db.execute(
+        delete(ChatSession).where(
+            ChatSession.user_id == user.id, ChatSession.session_key.in_(found)
+        )
+    )
+    await db.commit()
+    logger.info("删除了 %s 个会话：user=%s keys=%s", len(found), user.id, list(found))
+    return len(found)
 
 
 async def chat(db: AsyncSession, user: User, question: str, session_key: str | None = None) -> dict:
@@ -420,6 +810,9 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
 
     session_key = (session_key or "").strip() or new_session_key()
 
+    # 会话行（第一次聊就新建）。它的 summary 是"长期记忆"，下面会拼进 system
+    session = await get_or_create_session(db, user, session_key)
+
     # ① 把人说过的话捞出来，接在这轮的提问前面
     history = await load_history(db, user, session_key)
 
@@ -431,6 +824,13 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
     guard = kb_service.notes_block(None, max_chars=900)
     if guard:
         system_content += "\n下面是跑步知识库里明确说'不能这么说'的清单，回答时别踩：\n" + guard
+    # ② 长期记忆：只带最近 12 条消息，更早的靠这段摘要（≤300 字，成本固定）
+    if session.summary:
+        system_content += (
+            "\n【之前聊过（摘要，早于下面这些对话）】\n"
+            + session.summary
+            + "\n如果和下面最近的对话冲突，以最近的对话为准。"
+        )
 
     messages: list[dict] = [{"role": "system", "content": system_content}]
     for row in history:
@@ -517,8 +917,19 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
                 usage_total[key] = usage_total.get(key, 0) + value
         answer = last.strip() or "抱歉，我想不出合适的回答了，换个问法试试？"
 
+    # ② 最后统一清一遍排版（表格单元格里的加粗、一级标题），前端才渲染得对
+    answer = sanitize_markdown(answer)
+
     # ③ 回答也落库，下次追问能接上
     await save_message(db, user, session_key, "assistant", answer)
+
+    # ④ 更新会话表（条数/起止时间/标题），然后看要不要重写摘要。
+    # 摘要放后台跑：它要多一次模型调用，不能让用户等
+    await refresh_session_stats(db, session)
+    spawn_summarize(user.id, session_key)
+    # 第一次问答之后就生成概括型标题（B 方案）；改过标题的不会被覆盖
+    if session.title_source == "auto" and session.message_count >= 2:
+        spawn_title(user.id, session_key)
 
     return {
         "session_key": session_key,

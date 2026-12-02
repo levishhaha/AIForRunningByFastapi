@@ -18,13 +18,17 @@ from app.db.session import AsyncSessionLocal, get_db
 from app.models.chat_message import ChatMessage
 from app.models.user import User
 from app.schemas.chat import (
+    ChatDeleteRequest,
+    ChatDeleteResultOut,
     ChatHistoryOut,
     ChatMessageOut,
+    ChatRenameRequest,
     ChatRequest,
     ChatSessionListOut,
     ChatSessionOut,
 )
 from app.services import ai_service, chat_service, llm_client
+from app.services.format_rules import sanitize_markdown
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -118,6 +122,9 @@ async def analyze_run(
         answer, usage = await llm_client.chat(messages)
     except llm_client.LlmError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    # 清一遍排版（表格单元格里的加粗、一级标题），前端才渲染得对
+    answer = sanitize_markdown(answer)
 
     # ⑤ 存下来，下次同样的数据就不用再花钱了
     report = await ai_service.save_report(
@@ -376,6 +383,40 @@ async def ai_chat_sessions(
         total=len(rows),
         items=[ChatSessionOut(**row) for row in rows],
     )
+
+
+'''批量删会话（可一次传多个 session_key）'''
+@router.post(
+    "/chat/delete",
+    status_code=status.HTTP_200_OK,
+    response_model=ChatDeleteResultOut,
+    summary="AI 聊天：删除会话（支持批量）",
+)
+async def ai_chat_delete(
+    data: ChatDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChatDeleteResultOut:
+    deleted = await chat_service.delete_sessions(db, current_user, data.session_keys)
+    return ChatDeleteResultOut(deleted=deleted)
+
+
+'''改会话标题（改过之后系统不会再自动覆盖）'''
+@router.patch(
+    "/chat/{session_key}",
+    status_code=status.HTTP_200_OK,
+    summary="AI 聊天：改会话标题",
+)
+async def ai_chat_rename(
+    session_key: str,
+    data: ChatRenameRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    session = await chat_service.rename_session(db, current_user, session_key, data.title)
+    if session is None:
+        raise HTTPException(status_code=404, detail="找不到这个会话")
+    return {"session_key": session.session_key, "title": session.title, "detail": "标题已更新"}
 
 
 '''看某个会话之前的聊天记录（换手机 / 重新打开页面要用）'''

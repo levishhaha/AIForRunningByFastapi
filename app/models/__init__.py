@@ -7,6 +7,7 @@ from app.models.activity_stream import ActivityStream
 from app.models.daily_metrics import DailyMetric
 from app.models.ai_report import AiReport
 from app.models.chat_message import ChatMessage
+from app.models.chat_session import ChatSession
 from app.models.coros_account import CorosAccount
 
 
@@ -21,5 +22,6 @@ __all__ = [
     "DailyMetric",
     "AiReport",
     "ChatMessage",
+    "ChatSession",
     "CorosAccount",
 ]
