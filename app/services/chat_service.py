@@ -34,7 +34,7 @@ from app.models.daily_metrics import DailyMetric
 from app.models.user import User, UserProfile
 from app.core.config import settings
 from app.services import ai_service, kb_service, llm_client
-from app.services.format_rules import FORMAT_RULES, sanitize_markdown
+from app.services.format_rules import FORMAT_RULES, StreamSanitizer, sanitize_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -64,17 +64,39 @@ SYSTEM_PROMPT_BASE = """你是一位专业跑步教练，叫"教练"。说话务
 4. 用户问"今天该练啥""明天跑多少"这类问题，给具体数字（距离 km、配速秒/公里、心率上限）
 5. 回答用中文，篇幅尽量控制在 300 字以内（表格、列表本身不计入字数）
 6. 如果用户的诉求有风险（带伤训练、连续高强度、明显超量），先提醒再给建议
+7. **不许沿用聊天记录里上一轮出现过的数字和表格**（那是上一条回答的内容，可能已经过时）：
+   这轮要提日期、距离、次数、活动 id，必须重新调工具拿；工具没返回的就说"我这边查不到"
+8. 用户问"某天跑了吗""这周几次课"这类**事实核对**问题，必须调工具逐条核对后回答；
+   查不到就说"没有记录"，**绝对不许照着上一轮的表格格式自己补几行**
 """ + FORMAT_RULES
 
 # 知识库相关规矩：开关关掉时这两条不拼进去（那时候也没有 search_kb 工具）
-SYSTEM_PROMPT_KB = """7. 凡是"正常吗""该多少""这样行不行"这类**判断标准**的问题（心率区间、配速区间、周跑量涨幅、
+SYSTEM_PROMPT_KB = """9. 凡是"正常吗""该多少""这样行不行"这类**判断标准**的问题（心率区间、配速区间、周跑量涨幅、
    心率漂移、步频跑姿、伤病、恢复、营养、装备），**必须先调用 search_kb 查知识库再回答**——
    即使你自己记得答案也要查（以知识库为准，你的记忆可能过时或记错）；
    查不到就照实说"资料里没查到"；知识库明确说"资料未给出"的，就说"这个没有公认阈值"，**不许自己编一个数**
-8. 引用知识库结论时不必报文件路径，但如果用户问依据，就说"知识库里有研究支撑"
+10. 引用知识库结论时不必报文件路径，但如果用户问依据，就说"知识库里有研究支撑"
 """
 
 SYSTEM_PROMPT = SYSTEM_PROMPT_BASE + SYSTEM_PROMPT_KB
+
+# 哪些问题算"必须查数据"。
+# 为什么需要这个硬拦：实测模型会照着上一轮那张表格的格式，直接编出一张"最近 10 次课"
+# 的表（id、日期、距离全对不上库里的数据），而且一个字都不查 —— 提示词劝不住，
+# 只能在协议层强制它调工具（tool_choice="required"）。
+_DATA_QUESTION_HINTS = (
+    "跑", "训练", "公里", "km", "配速", "心率", "步频", "步幅", "活动", "记录",
+    "距离", "周", "月", "号", "天", "id", "课", "几次",
+)
+
+
+def _must_call_tool(question: str) -> bool:
+    """这句话是不是在问数据（问数据就必须先查工具，不许凭印象答）。"""
+    lowered = question.lower()
+    for hint in _DATA_QUESTION_HINTS:
+        if hint in lowered:
+            return True
+    return False
 
 # 工具清单（给模型看的说明书）。注意：user_id 不在参数里 —— 那是服务端塞的
 TOOLS: list[dict] = [
@@ -163,11 +185,17 @@ def active_tools() -> list[dict]:
     """按开关返回可用的工具清单。关掉知识库时，连 search_kb 这个工具都不给模型看。"""
     if settings.kb_enabled:
         return TOOLS
-    return [tool for tool in TOOLS if tool["function"]["name"] != "search_kb"]
+    # 知识库关闭的情况
+    result = []
+    for tool in TOOLS:
+        if tool["function"]["name"] != "search_kb":
+            result.append(tool)
+    return result
 
 
+"""生成一个会话标id"""
 def new_session_key() -> str:
-    """生成一个会话标识（前端拿不到就现场发一个给它）。"""
+    # 生成一个随机uuid128位（a3f1e2d4-7b8c-4d9e-...），.hex去掉中间的-，[:12]取前12位
     return uuid.uuid4().hex[:12]
 
 
@@ -175,6 +203,7 @@ def new_session_key() -> str:
 '''每个工具都返回 dict（会被 json.dumps 塞回给模型）'''
 
 
+'''获得最近跑步数据摘要'''
 async def _tool_list_recent_runs(db: AsyncSession, user: User, args: dict) -> dict:
     days = max(1, min(int(args.get("days") or 30), 365))
     limit = max(1, min(int(args.get("limit") or 10), 30))
@@ -200,12 +229,12 @@ async def _tool_list_recent_runs(db: AsyncSession, user: User, args: dict) -> di
                 "avg_hr": row.avg_hr,
                 "max_hr": row.max_hr,
                 "training_load": row.training_load,
-            }
-            for row in rows
+            }for row in rows
         ],
     }
 
 
+'''单次跑步详情'''
 async def _tool_get_run_detail(db: AsyncSession, user: User, args: dict) -> dict:
     try:
         activity_id = int(args.get("activity_id"))
@@ -226,6 +255,7 @@ async def _tool_get_run_detail(db: AsyncSession, user: User, args: dict) -> dict
     return data
 
 
+'''每日身体数据'''
 async def _tool_get_daily_health(db: AsyncSession, user: User, args: dict) -> dict:
     days = max(1, min(int(args.get("days") or 7), 30))
     since = date.today() - timedelta(days=days)
@@ -257,12 +287,14 @@ async def _tool_get_daily_health(db: AsyncSession, user: User, args: dict) -> di
     }
 
 
+'''周报汇总'''
 async def _tool_get_week_summary(db: AsyncSession, user: User, args: dict) -> dict:
     days = max(1, min(int(args.get("days") or 7), 30))
     payload = await ai_service.build_week_payload(db, user, days=days)
     return {k: v for k, v in payload.items() if k != "prompt"}
 
 
+'''获取个人资料'''
 async def _tool_get_my_profile(db: AsyncSession, user: User, args: dict) -> dict:
     profile = (
         await db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
@@ -279,16 +311,13 @@ async def _tool_get_my_profile(db: AsyncSession, user: User, args: dict) -> dict
     }
 
 
+'''跑步知识库检索'''
 async def _tool_search_kb(db: AsyncSession, user: User, args: dict) -> dict:
-    """查知识库：不碰数据库，只查离线建好的 docs/kb/index.json。
-
-    注意这里不用 user_id —— 知识库对所有人一样，是"公共常识"。
-    """
     query = str(args.get("query") or "").strip()
     if not query:
         return {"error": "query 不能为空"}
 
-    # 同一个问题在一次对话里被反复问（模型换着说法试）时会重复算，缓存一下
+    # 同一个问题可能反复提问，将第一次的回答返回
     if query in _KB_CALL_CACHE:
         return _KB_CALL_CACHE[query]
 
@@ -341,6 +370,7 @@ async def run_tool(db: AsyncSession, user: User, name: str, args: dict) -> dict:
 
 # ---------------- 聊天主流程 ----------------
 
+'''获取历史聊天，HISTORY_LIMIT条'''
 async def load_history(db: AsyncSession, user: User, session_key: str) -> list[ChatMessage]:
     rows = (
         await db.execute(
@@ -353,8 +383,27 @@ async def load_history(db: AsyncSession, user: User, session_key: str) -> list[C
     return list(reversed(rows))
 
 
-async def save_message(db: AsyncSession, user: User, session_key: str, role: str, content: str) -> ChatMessage:
-    message = ChatMessage(user_id=user.id, session_key=session_key, role=role, content=content)
+'''存一条消息'''
+async def save_message(
+    db: AsyncSession,
+    user: User,
+    session_key: str,
+    role: str,
+    content: str,
+    *,
+    tool_calls: list[dict] | None = None,
+    usage: dict | None = None,
+    rounds: int | None = None,
+) -> ChatMessage:
+    message = ChatMessage(
+        user_id=user.id,
+        session_key=session_key,
+        role=role,
+        content=content,
+        tool_calls=json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None,
+        usage=json.dumps(usage, ensure_ascii=False) if usage else None,
+        rounds=rounds,
+    )
     db.add(message)
     await db.commit()
     await db.refresh(message)
@@ -407,6 +456,7 @@ async def list_sessions(db: AsyncSession, user: User, limit: int = 20) -> list[d
         last = by_id.get(last_ids.get(row.session_key))
         items.append(
             {
+                "id": row.id,
                 "session_key": row.session_key,
                 "title": row.title or _clip(last.content, 30) if last else row.title,
                 "summary": row.summary or "",
@@ -423,8 +473,8 @@ async def list_sessions(db: AsyncSession, user: User, limit: int = 20) -> list[d
 
 # ---------------- 会话表 + 摘要（长期记忆） ----------------
 
+'''用会话id获取或创建一个会话行'''
 async def get_or_create_session(db: AsyncSession, user: User, session_key: str) -> ChatSession:
-    """拿到这个 key 的会话行；第一次聊就新建一行。"""
     session = (
         await db.execute(
             select(ChatSession).where(
@@ -451,12 +501,9 @@ async def get_or_create_session(db: AsyncSession, user: User, session_key: str) 
     return session
 
 
+'''重新获取并更新会话'''
 async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatSession:
-    """重算条数和起止时间、补标题。
-
-    为什么不"加一"而是重算：重算永远对，不用怕中途抛异常导致计数飘。
-    一次聚合查询，代价很小。
-    """
+    #      这两个id没用
     total, first_id, last_id, first_at, last_at = (
         await db.execute(
             select(
@@ -478,11 +525,9 @@ async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatS
     if last_at:
         session.ended_at = last_at
 
-    # 标题：只在"用户没自己改过"的时候由系统写
-    #   auto   = 截取第一句提问（先保证列表里不空着）
-    #   ai     = 第一次回答后用模型概括（更好看，见 generate_title）
-    #   manual = 用户自己改的，谁都不许覆盖
-    if session.title_source not in ("manual", "ai") and first_id:
+    if session.title_source not in ("manual", "ai"):
+        '''
+        # 截取第一条消息的前 30 个字作为标题。但是现在来看不需要。
         first_user = (
             await db.execute(
                 select(ChatMessage)
@@ -501,6 +546,12 @@ async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatS
                 session.title = text[:30] + ("…" if len(text) > 30 else "")
             if session.title_source != "ai":
                 session.title_source = "auto"
+        '''
+        text = "新对话"
+        if not session.title:
+            session.title = text
+        if session.title_source != "ai" and session.title_source != "manual":
+            session.title_source = "auto"
 
     await db.commit()
     await db.refresh(session)
@@ -718,8 +769,8 @@ async def generate_title(db: AsyncSession, session: ChatSession) -> bool:
     return True
 
 
+"""后台任务：生成标题。"""
 async def _title_job(user_id: int, session_key: str) -> None:
-    """后台任务：生成标题。"""
     try:
         async with AsyncSessionLocal() as db:
             session = (
@@ -736,15 +787,15 @@ async def _title_job(user_id: int, session_key: str) -> None:
         logger.exception("后台标题任务失败：user=%s session=%s", user_id, session_key)
 
 
+"""丢到后台生成标题，不让用户等。"""
 def spawn_title(user_id: int, session_key: str) -> None:
-    """丢到后台生成标题，不让用户等。"""
     task = asyncio.create_task(_title_job(user_id, session_key))
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
+"""改标题。改完标成 manual，以后自动生成不会再覆盖。"""
 async def rename_session(db: AsyncSession, user: User, session_key: str, title: str) -> ChatSession | None:
-    """改标题。改完标成 manual，以后自动生成不会再覆盖。"""
     session = (
         await db.execute(
             select(ChatSession).where(
@@ -762,13 +813,8 @@ async def rename_session(db: AsyncSession, user: User, session_key: str, title: 
     return session
 
 
+"""批量删会话（连同里面的消息）。返回真的删了几个会话。"""
 async def delete_sessions(db: AsyncSession, user: User, session_keys: list[str]) -> int:
-    """批量删会话（连同里面的消息）。返回真的删了几个会话。
-
-    注意两份数据都要删：chat_session（列表里的那条）+ chat_message（对话内容）。
-    只删表不删消息 → 消息变孤儿，列表里看不到但还占空间。
-    只能删自己的：where 里永远带 user_id。
-    """
     keys = [key.strip() for key in session_keys if key and key.strip()]
     if not keys:
         return 0
@@ -798,22 +844,139 @@ async def delete_sessions(db: AsyncSession, user: User, session_keys: list[str])
     return len(found)
 
 
-async def chat(db: AsyncSession, user: User, question: str, session_key: str | None = None) -> dict:
-    """问一句，可能触发多轮工具调用，最后返回回答。
+"""删除单条 / 多条对话消息。返回真的删了几条。
 
-    返回 dict：answer / session_key / tool_calls（看它都查了什么）/ usage / rounds
+跟"删会话"的区别：
+    删会话 = 整个对话连锅端（chat_session + 里面所有 chat_message）
+    删对话 = 只删某几条消息（比如那句答错的），会话本身还在
+
+删完要重算会话统计（message_count / ended_at / 标题），
+否则列表页会显示"8 条消息"但点进去只剩 5 条。
+标题用的是第一句提问，如果第一句被删了，重算时会自动取新的第一句。
+"""
+async def delete_messages(db: AsyncSession, user: User, message_ids: list[int]) -> int:
+    # 去重 + 过滤非法 id，顺手保持顺序（dict 从 3.7 起有序）
+    ids = [mid for mid in dict.fromkeys(message_ids) if isinstance(mid, int) and mid > 0]
+    if not ids:
+        return 0
+
+    # 先查出来：① 只删属于当前用户的 ② 记下这些消息属于哪些会话
+    rows = (
+        await db.execute(
+            select(ChatMessage.id, ChatMessage.session_key).where(
+                ChatMessage.user_id == user.id, ChatMessage.id.in_(ids)
+            )
+        )
+    ).all()
+    if not rows:
+        return 0
+
+    found_ids = [row.id for row in rows]
+    keys = {row.session_key for row in rows}
+
+    await db.execute(
+        delete(ChatMessage).where(
+            ChatMessage.user_id == user.id, ChatMessage.id.in_(found_ids)
+        )
+    )
+    await db.flush()
+
+    # 受影响的会话逐个重算；一个都不剩的会话连行一起删掉（不然列表里挂着个空会话）
+    for key in keys:
+        session = (
+            await db.execute(
+                select(ChatSession).where(
+                    ChatSession.user_id == user.id, ChatSession.session_key == key
+                )
+            )
+        ).scalar_one_or_none()
+        if session is None:
+            continue
+        await refresh_session_stats(db, session)
+        if session.message_count == 0:
+            await db.delete(session)
+
+    await db.commit()
+    logger.info("删除了 %s 条消息：user=%s ids=%s", len(found_ids), user.id, found_ids)
+    return len(found_ids)
+
+
+# 工具的中文说明：流式时先把它发给前端，用户就知道"正在干嘛"，
+# 而不是盯着一个转圈等 5 秒。改了工具名记得同步这里（漏了会退回工具名原文）
+TOOL_LABELS = {
+    "list_recent_runs": "正在查最近的跑步记录",
+    "get_run_detail": "正在看这次跑步的细节",
+    "get_daily_health": "正在查最近的身体状态",
+    "get_week_summary": "正在汇总这一周",
+    "get_my_profile": "正在看你的个人资料",
+    "search_kb": "正在查跑步知识库",
+}
+
+
+def tool_label(name: str, args: dict | None = None) -> str:
+    """给前端看的"正在干嘛"文案。没有登记的工具就退回工具名。"""
+    label = TOOL_LABELS.get(name)
+    if not label:
+        return f"正在调用 {name}"
+    # 少数工具带上关键参数更直观（比如在看最近几天）
+    if isinstance(args, dict) and args.get("days"):
+        if name == "get_week_summary":
+            return f"正在汇总最近 {args['days']} 天"
+        if name == "get_daily_health":
+            return f"正在查最近 {args['days']} 天的身体状态"
+    return label
+
+
+"""给模型正在想的空窗期补心跳帧。"""
+async def _with_ping(agen, interval: float = 5.0):
+    iterator = agen.__aiter__()
+    task = asyncio.ensure_future(iterator.__anext__())
+    try:
+        while True:
+            done, _pending = await asyncio.wait({task}, timeout=interval)
+            # interval 秒内没有结果就就发一个 ping
+            if not done:
+                yield "ping", None
+                continue
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                return
+            yield item
+            task = asyncio.ensure_future(iterator.__anext__())
+    finally:
+        # 前端断开时别把半个请求留在后台
+        if not task.done():
+            task.cancel()
+
+
+async def stream_chat(
+    db: AsyncSession,
+    user: User,
+    question: str,
+    session_key: str | None = None,
+):
+    """问一句，一边算一边把过程发出去（yield 事件字典）。
+
+    事件类型（前端按 type 分支处理）：
+        {"type": "start",  "session_key", "rounds_max"}
+        {"type": "tool",   "name", "label", "round"}
+        {"type": "delta",  "text"}           ← 真正的回答增量
+        {"type": "done",   "answer", "session_key", "rounds", "usage", "tool_calls"}
+
+    为什么把它做成生成器、而不是"流式一个版本、非流式另一个版本"：
+        两份代码以后必然跑偏（改了一边忘一边）。所以流式这一份是唯一实现，
+        chat() 只是把它跑完、把 delta 拼起来 —— 两条路走同一套逻辑。
     """
+    # 处理一下输入：空格、None、过长
     question = (question or "").strip()
     if not question:
         raise ValueError("问题不能为空")
     question = question[:MAX_QUESTION_CHARS]
 
+    # 获取 session_key 的会话以及对话历史
     session_key = (session_key or "").strip() or new_session_key()
-
-    # 会话行（第一次聊就新建）。它的 summary 是"长期记忆"，下面会拼进 system
     session = await get_or_create_session(db, user, session_key)
-
-    # ① 把人说过的话捞出来，接在这轮的提问前面
     history = await load_history(db, user, session_key)
 
     # 常驻一小段"禁区清单"（知识库第 7 节）：不占多少 token，但能挡掉最常见的错话。
@@ -824,7 +987,7 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
     guard = kb_service.notes_block(None, max_chars=900)
     if guard:
         system_content += "\n下面是跑步知识库里明确说'不能这么说'的清单，回答时别踩：\n" + guard
-    # ② 长期记忆：只带最近 12 条消息，更早的靠这段摘要（≤300 字，成本固定）
+    # 长期记忆：只带最近 12 条消息，更早的靠这段摘要（≤300 字，成本固定）
     if session.summary:
         system_content += (
             "\n【之前聊过（摘要，早于下面这些对话）】\n"
@@ -840,90 +1003,192 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
     # 先落库用户这句（就算后面模型挂了，用户的话也不会丢）
     await save_message(db, user, session_key, "user", question)
 
-    # ② 循环：模型可能连着要求查好几次
+    # 第一帧立刻发：前端马上就有 session_key，也不用猜"到底连上了没有"
+    yield {"type": "start", "session_key": session_key, "rounds_max": MAX_ROUNDS}
+
+    sanitizer = StreamSanitizer()
+    parts: list[str] = []
     tool_trace: list[dict] = []
     usage_total: dict = {}
-    answer = ""
     rounds = 0
     # 知识库最多查 2 次：实测模型会为了找一个"知识库本来就没有的数字"连查 3~4 轮，
     # 每轮都要把整段对话重发一遍（一轮上万 token），必须硬拦
     kb_calls = 0
+    # 第一轮如果是"问数据"的问题，强制模型先调工具（不许直接开答）
+    force_first_tools = _must_call_tool(question) and bool(active_tools())
 
-    for round_index in range(1, MAX_ROUNDS + 1):
-        rounds = round_index
-        message, usage = await llm_client.chat_with_tools(messages, active_tools())
-        for key, value in (usage or {}).items():
-            if isinstance(value, int):
-                usage_total[key] = usage_total.get(key, 0) + value
+    try:
+        for round_index in range(1, MAX_ROUNDS + 1):
+            rounds = round_index
+            calls: list[dict] | None = None
 
-        tool_calls = message.get("tool_calls") or []
-        if not tool_calls:
-            answer = (message.get("content") or "").strip()
-            break
+            async for kind, payload in _with_ping(
+                llm_client.chat_stream_events(
+                    messages,
+                    active_tools(),
+                    tool_choice="required" if (round_index == 1 and force_first_tools) else "auto",
+                )
+            ):
+                if kind == "ping":
+                    # 只是让前端知道"还活着"，不影响正文
+                    yield {"type": "ping"}
+                elif kind == "delta":
+                    chunk = sanitizer.feed(payload)
+                    if chunk:
+                        parts.append(chunk)
+                        yield {"type": "delta", "text": chunk}
+                elif kind == "tool_calls":
+                    calls = payload
+                elif kind == "usage":
+                    _add_usage(usage_total, payload)
 
-        # 把模型这条"我要调工具"的消息原样放回去（协议要求），再逐个执行
-        messages.append(
-            {
-                "role": "assistant",
-                "content": message.get("content") or "",
-                "tool_calls": tool_calls,
-            }
-        )
-        for call in tool_calls:
-            func = call.get("function") or {}
-            name = func.get("name") or ""
-            raw_args = func.get("args") or func.get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-            except ValueError:
-                args = {}
-
-            if name == "search_kb":
-                kb_calls += 1
-                if kb_calls > 2:
-                    result = {
-                        "error": (
-                            "知识库这次已经查过 2 次了。不要再查，直接用上面查到的内容回答；"
-                            "如果确实没有那个数字，就照实说'资料里没给这个数'"
-                        )
-                    }
-                    tool_trace.append({"name": name, "args": args, "blocked": True})
+            if not calls:
+                # 兜底：明明强制了工具调用，模型还是直接开答（个别供应商会忽略 required）。
+                # 这时把刚才那段话丢掉、补一句提醒再来一次，别把编的数字发给用户。
+                if round_index == 1 and force_first_tools and not tool_trace:
+                    logger.warning("模型没调工具就想回答数据问题，已拦下重试：%s", question[:30])
                     messages.append(
                         {
-                            "role": "tool",
-                            "tool_call_id": call.get("id"),
-                            "content": json.dumps(result, ensure_ascii=False),
+                            "role": "system",
+                            "content": (
+                                "你刚才没有调用任何工具就开始回答。这个问题涉及真实数据，"
+                                "现在先调用 list_recent_runs（或相应工具）查一次，再根据返回结果回答。"
+                            ),
                         }
                     )
+                    parts.clear()
+                    sanitizer = StreamSanitizer()
                     continue
+                # 这一轮没有工具调用 = 模型已经把话说完了
+                break
 
-            result = await run_tool(db, user, name, args)
-            tool_trace.append({"name": name, "args": args})
+            # 把模型要调用的工具写进对话里
             messages.append(
                 {
-                    "role": "tool",
-                    "tool_call_id": call.get("id"),
-                    "content": json.dumps(result, ensure_ascii=False),
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call.get("id") or f"call_{index}",
+                            "type": "function",
+                            "function": {
+                                "name": call.get("name") or "",
+                                "arguments": call.get("arguments") or "{}",
+                            },
+                        # list(enumerate(["a", "b", "c"]))-> [(0, "a"), (1, "b"), (2, "c")]
+                        }for index, call in enumerate(calls)
+                    ],
                 }
             )
 
-    if not answer:
-        # 轮数用完还没给出结论：再要一次"直接用现有信息回答"，不许再调工具
-        last, usage = await llm_client.chat(
-            messages + [{"role": "user", "content": "请直接用上面已有的信息回答，不要再查了。"}]
+            # 执行工具
+            for call in calls:
+                name = call.get("name") or ""
+                try:
+                    args = json.loads(call.get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+
+                # 先告诉前端"我在查什么"，再真去查（这几百毫秒里屏幕上要有点动静）
+                yield {
+                    "type": "tool",
+                    "name": name,
+                    "label": tool_label(name, args),
+                    "round": rounds,
+                }
+
+                # 限制知识库调用次数
+                if name == "search_kb":
+                    kb_calls += 1
+                    if kb_calls > 2:
+                        result = {
+                            "error": (
+                                "知识库这次已经查过 2 次了。不要再查，直接用上面查到的内容回答；"
+                                "如果确实没有那个数字，就照实说'资料里没给这个数'"
+                            )
+                        }
+                        tool_trace.append(
+                            {"name": name, "args": args, "blocked": True, "round": rounds}
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.get("id") or "",
+                                "content": json.dumps(result, ensure_ascii=False), # 将结果转为纯文本
+                            }
+                        )
+                        continue
+
+                result = await run_tool(db, user, name, args)
+                tool_trace.append({"name": name, "args": args, "round": rounds})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id") or "",
+                        "content": json.dumps(result, ensure_ascii=False), # 将结果转为纯文本
+                    }
+                )
+        else:
+            # 轮数用完还没给结论：再要一次"直接用现有信息回答"，这次不带工具
+            last, usage = await llm_client.chat(
+                messages + [{"role": "user", "content": "请直接用上面已有的信息回答，不要再查了。"}]
+            )
+            _add_usage(usage_total, usage)
+            tail = sanitizer.feed(last.strip())
+            if tail:
+                parts.append(tail)
+                yield {"type": "delta", "text": tail}
+    except (asyncio.CancelledError, GeneratorExit):
+        # 用户断开了（切后台、关页面）：把已经吐出来的字留下来，别白花钱。
+        # 注意这里**不能 await 数据库操作** —— 任务正在被取消，任何 await 都会立刻再被
+        # 取消一次，还会把底层 aiosqlite 连接搞成"假活"状态（下个请求会撞
+        # no active connection）。所以扔给一个独立任务去存。
+        _spawn_partial_save(
+            user.id,
+            session_key,
+            _drain_partial(sanitizer, parts),
+            tool_trace,
+            usage_total,
+            rounds,
         )
-        for key, value in (usage or {}).items():
-            if isinstance(value, int):
-                usage_total[key] = usage_total.get(key, 0) + value
-        answer = last.strip() or "抱歉，我想不出合适的回答了，换个问法试试？"
+        raise
+    except Exception:
+        # 出错也要保住前半段，然后往上抛让接口层发 error 帧
+        await _save_partial(
+            db,
+            user,
+            session_key,
+            _drain_partial(sanitizer, parts),
+            tool_trace,
+            usage_total,
+            rounds,
+        )
+        raise
 
-    # ② 最后统一清一遍排版（表格单元格里的加粗、一级标题），前端才渲染得对
-    answer = sanitize_markdown(answer)
+    final_tail = sanitizer.flush()
+    if final_tail:
+        parts.append(final_tail)
+        yield {"type": "delta", "text": final_tail}
 
-    # ③ 回答也落库，下次追问能接上
-    await save_message(db, user, session_key, "assistant", answer)
+    # 最后再整体清一遍（分块清洗有可能漏掉跨块的情况），跟非流式保持一致
+    answer = sanitize_markdown("".join(parts)).strip()
+    if not answer:
+        answer = "抱歉，我想不出合适的回答了，换个问法试试？"
 
-    # ④ 更新会话表（条数/起止时间/标题），然后看要不要重写摘要。
+    await save_message(
+        db,
+        user,
+        session_key,
+        "assistant",
+        answer,
+        tool_calls=tool_trace,
+        usage=usage_total,
+        rounds=rounds,
+    )
+
+    # 更新会话表（条数/起止时间/标题），然后看要不要重写摘要。
     # 摘要放后台跑：它要多一次模型调用，不能让用户等
     await refresh_session_stats(db, session)
     spawn_summarize(user.id, session_key)
@@ -931,10 +1196,150 @@ async def chat(db: AsyncSession, user: User, question: str, session_key: str | N
     if session.title_source == "auto" and session.message_count >= 2:
         spawn_title(user.id, session_key)
 
-    return {
-        "session_key": session_key,
+    yield {
+        "type": "done",
         "answer": answer,
-        "tool_calls": tool_trace,
+        "session_key": session_key,
         "rounds": rounds,
         "usage": usage_total,
+        "tool_calls": tool_trace,
     }
+
+
+"""把多次调用的用量累加。"""
+def _add_usage(total: dict, usage: dict | None) -> None:
+    for key, value in (usage or {}).items():
+        if isinstance(value, int):
+            total[key] = total.get(key, 0) + value
+
+
+def _drain_partial(sanitizer: StreamSanitizer, parts: list[str]) -> str:
+    """把缓冲里最后半行放出来，并拼成完整文本（不改 parts 以外的状态）。"""
+    tail = sanitizer.flush()
+    if tail:
+        parts.append(tail)
+    return sanitize_markdown("".join(parts)).strip()
+
+
+async def _save_partial(
+    db: AsyncSession,
+    user: User,
+    session_key: str,
+    text: str,
+    tool_calls: list[dict] | None = None,
+    usage: dict | None = None,
+    rounds: int | None = None,
+) -> None:
+    """出错时把已经生成的半截回答存下来。
+
+    为什么要存：一次聊天可能花好几次调用的钱，前端断了不代表钱没花。
+    加一句"回答中断"的提示，是为了下次追问时模型知道这段没说完，不会当结论用。
+    """
+    if not text:
+        return
+    try:
+        await save_message(
+            db,
+            user,
+            session_key,
+            "assistant",
+            text + "\n\n（回答中断）",
+            tool_calls=tool_calls,
+            usage=usage,
+            rounds=rounds,
+        )
+        await db.commit()
+    except Exception:
+        logger.exception("保存半截回答失败：session=%s", session_key)
+
+
+def _spawn_partial_save(
+    user_id: int,
+    session_key: str,
+    text: str,
+    tool_calls: list[dict] | None = None,
+    usage: dict | None = None,
+    rounds: int | None = None,
+) -> None:
+    """断开连接时用：把"存半截回答"这件事丢给一个独立任务。
+
+    为什么必须独立：请求被取消时，当前协程里任何 await 都会马上再抛一次
+    CancelledError，数据库操作根本跑不完，还会连带把连接弄坏。
+    """
+    if not text:
+        return
+    task = asyncio.create_task(
+        _partial_save_job(user_id, session_key, text, tool_calls, usage, rounds)
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _partial_save_job(
+    user_id: int,
+    session_key: str,
+    text: str,
+    tool_calls: list[dict] | None = None,
+    usage: dict | None = None,
+    rounds: int | None = None,
+) -> None:
+    """独立任务：自己开一个数据库会话，把半截回答 + 会话统计写回去。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            user = await db.get(User, user_id)
+            if user is None:
+                return
+            await save_message(
+                db,
+                user,
+                session_key,
+                "assistant",
+                text + "\n\n（回答中断）",
+                tool_calls=tool_calls,
+                usage=usage,
+                rounds=rounds,
+            )
+            session = (
+                await db.execute(
+                    select(ChatSession).where(
+                        ChatSession.user_id == user_id, ChatSession.session_key == session_key
+                    )
+                )
+            ).scalar_one_or_none()
+            if session is not None:
+                await refresh_session_stats(db, session)
+            await db.commit()
+            logger.info("已保存中断的半截回答：session=%s 长度=%s", session_key, len(text))
+    except Exception:
+        logger.exception("后台保存半截回答失败：session=%s", session_key)
+
+
+async def chat(db: AsyncSession, user: User, question: str, session_key: str | None = None) -> dict:
+    """问一句，可能触发多轮工具调用，最后返回回答（非流式入口）。
+
+    返回 dict：answer / session_key / tool_calls（看它都查了什么）/ usage / rounds
+
+    实现上就是"把 stream_chat 跑完、把 delta 拼起来"—— 不另写一套逻辑，
+    免得以后流式和非流式的行为对不上。
+    """
+    result: dict = {
+        "session_key": "",
+        "answer": "",
+        "tool_calls": [],
+        "rounds": 0,
+        "usage": {},
+    }
+    async for event in stream_chat(db, user, question, session_key):
+        if event["type"] == "start":
+            result["session_key"] = event["session_key"]
+        elif event["type"] == "done":
+            result.update(
+                {
+                    "session_key": event["session_key"],
+                    "answer": event["answer"],
+                    "tool_calls": event["tool_calls"],
+                    "rounds": event["rounds"],
+                    "usage": event["usage"],
+                }
+            )
+    return result

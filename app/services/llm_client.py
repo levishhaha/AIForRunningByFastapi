@@ -236,3 +236,111 @@ async def chat_with_tools(
     if not choices:
         raise LlmError("大模型没有返回任何内容")
     return choices[0].get("message") or {}, data.get("usage") or {}
+
+
+async def chat_stream_events(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    temperature: float | None = None,
+    tool_choice: str | None = None,
+):
+    """流式 + 工具：边吐字边告诉你要调哪些工具。
+
+    为什么不用现成的 chat_stream：它只会 yield 文本，工具调用全被丢掉了。
+
+    这个函数 yield 三种事件（元组，第一个元素是类型）：
+        ("delta", "一段文字")                    → 前端立刻显示
+        ("tool_calls", [{id,name,arguments},…])  → 模型要查数据，你先去查
+        ("usage", {"prompt_tokens": …})          → 结束时给一次
+
+    顺序保证：delta 可能很多次，tool_calls 最多一次且在流末尾，usage 最后。
+    一次调用里要么"有 tool_calls 没内容"，要么"有内容没 tool_calls"，
+    两种都正常（模型要么回答，要么查数据）。
+
+    工具参数的坑（这是流式最麻烦的地方）：
+        非流式时 arguments 是一个完整 JSON 字符串；流式时它被切成好几段发过来，
+        每段都带一个 index（第几个工具调用）。所以必须按 index 累积字符串，
+        等流结束再 json.loads，不能每来一段就解析。
+    """
+    if not settings.llm_configured:
+        raise LlmError("还没配置大模型：请在 .env 里填 LLM_API_KEY", status_code=503)
+
+    body: dict = {
+        "model": settings.llm_model,
+        "messages": messages,
+        "temperature": settings.llm_temperature if temperature is None else temperature,
+        "max_tokens": settings.llm_max_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if tools:
+        body["tools"] = tools
+        # tool_choice 默认 "auto"（模型自己决定查不查）；
+        # 传 "required" 就是强制它必须先调一个工具 —— 用来治"忘了查就编数据"
+        body["tool_choice"] = tool_choice or "auto"
+    if settings.llm_disable_thinking:
+        body["thinking"] = {"type": "disabled"}
+
+    url = settings.llm_base_url.rstrip("/") + "/chat/completions"
+    # 按 index 攒工具调用；键是 index，值是 {id,name,arguments}
+    slots: dict[int, dict] = {}
+    usage: dict = {}
+
+    try:
+        async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
+            async with client.stream("POST", url, headers=_headers(), json=body) as resp:
+                if resp.status_code != 200:
+                    raw = await resp.aread()
+                    message = raw.decode("utf-8", "ignore")[:500]
+                    try:
+                        message = (json.loads(message).get("error") or {}).get("message") or message
+                    except ValueError:
+                        pass
+                    logger.error("大模型流式返回 %s：%s", resp.status_code, message)
+                    raise LlmError(f"大模型返回错误（{resp.status_code}）：{message[:200]}")
+
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except ValueError:
+                        continue
+
+                    if obj.get("usage"):
+                        usage = obj["usage"]
+
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+
+                    text = delta.get("content") or ""
+                    if text:
+                        yield ("delta", text)
+
+                    for piece in delta.get("tool_calls") or []:
+                        index = piece.get("index")
+                        if index is None:
+                            index = 0
+                        slot = slots.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        if piece.get("id"):
+                            slot["id"] = piece["id"]
+                        function = piece.get("function") or {}
+                        if function.get("name"):
+                            slot["name"] = function["name"]
+                        if function.get("arguments"):
+                            slot["arguments"] += function["arguments"]
+    except httpx.HTTPError as exc:
+        logger.exception("调用大模型失败（网络层，流式+工具）")
+        raise LlmError(f"连不上大模型服务：{type(exc).__name__}") from exc
+
+    if slots:
+        calls = [slots[i] for i in sorted(slots)]
+        yield ("tool_calls", calls)
+    if usage:
+        yield ("usage", usage)

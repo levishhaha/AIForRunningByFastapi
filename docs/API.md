@@ -139,9 +139,11 @@ GET /coros/activities?limit=20&offset=20   # 第 2 页
 | POST | `/ai/run/{id}/analyze/stream` | ✅ | 同上但**流式 SSE**（首字 1~2 秒） |
 | POST | `/ai/run/{id}/analyze/structured` | ✅ | 同上但返回**结构化 JSON**（画卡片用） |
 | POST | `/ai/chat` | ✅ | **聊天教练**（带工具调用，可多轮追问） |
-| GET | `/ai/chat/sessions` | ✅ | 我的会话列表（含 `session_key`，历史页面用） |
+| POST | `/ai/chat/stream` | ✅ | **聊天教练·流式**（SSE，帧类型 `start/tool/ping/delta/done/error`） |
+| GET | `/ai/chat/sessions` | ✅ | 我的会话列表（含 `id` 和 `session_key`，历史页面用） |
 | PATCH | `/ai/chat/{session_key}` | ✅ | 改会话标题（≤30 字，改过就不再自动覆盖） |
-| POST | `/ai/chat/delete` | ✅ | 删会话，**支持批量**（消息一起删） |
+| DELETE | `/ai/chat/sessions` | ✅ | 删会话（body 传 `session_keys`，传 1 个就是单条） |
+| DELETE | `/ai/chat/messages` | ✅ | 删对话消息（body 传 `message_ids`，单条或多条都行） |
 | GET | `/ai/chat/{session_key}` | ✅ | 某个会话的聊天记录 |
 
 ---
@@ -507,19 +509,72 @@ data: {"done": true, "cached": false, "usage": {"completion_tokens": 335}}
 {
   "session_key": "a1b2c3d4e5f6",
   "answer": "最近 10 次里最长的是 11月14日的 30 公里长跑……",
-  "tool_calls": [{"name": "list_recent_runs", "args": {"days": 30}}, {"name": "get_run_detail", "args": {"activity_id": 35}}],
+  "tool_calls": [{"name": "list_recent_runs", "args": {"days": 30}, "round": 1},
+                 {"name": "search_kb", "args": {"query": "心率漂移"}, "round": 2}],
   "rounds": 3,
   "usage": {"prompt_tokens": 1420, "completion_tokens": 380}
 }
 ```
 
 - 后端最多让模型查 4 轮（`rounds` 就是实际轮数），防止无限花钱。
+- 问**数据类**问题（提到跑步、距离、心率、活动、日期、id 等）时，第一轮会强制模型先调工具
+  （`tool_choice=required`），所以这类问题的 `rounds` 至少是 2 —— 这是为了防止它顺着上一轮的表格
+  凭空编数据（实测过：不强制时会自己补一张 id 对不上的表）。闲聊（"你好"）不受影响，仍是 1 轮。
 - `tool_calls` 可以忽略，也可以拿来显示"它查了什么"（透明度好，用户更信）。
 - 一次聊天通常是 2~4 次模型调用，比 analyze 贵 2~3 倍。
 - **它现在能查知识库**：第 6 个工具 `search_kb(query)`，问"心率漂移多少算正常""周跑量涨多少安全"
   这类标准问题时它会先去查那 184 篇跑步资料，再回答。同一次对话最多真查 2 次
   （第 3 次后端直接拦住，让它用已有信息回答），实测"心率漂移 8% 正常吗"= `rounds: 2`、`prompt_tokens: 3959`。
-- 历史记录：`GET /ai/chat/{session_key}` → `{session_key, total, items:[{id, role, content, created_at}]}`。
+- 历史记录：`GET /ai/chat/{session_key}` → `{session_key, total, items:[{id, role, content, tool_calls, usage, rounds, created_at}]}`。
+  其中 `tool_calls / usage / rounds` 只有 assistant 消息有值（前端可以画成"本次查询：最近跑步记录 → 这次跑步细节"）：
+  ```json
+  {
+    "role": "assistant",
+    "content": "## 最近 5 次跑步……",
+    "tool_calls": [{"name": "list_recent_runs", "args": {"limit": 5}, "round": 1},
+                   {"name": "get_run_detail", "args": {"activity_id": 141}, "round": 2}],
+    "usage": {"prompt_tokens": 10200, "completion_tokens": 401, "total_tokens": 10601},
+    "rounds": 3
+  }
+  ```
+  `usage` 是这次回答**所有轮次累加**的消耗（工具调用每轮都算钱）；`rounds` 是模型查了几轮。
+  每条 `tool_calls` 都带 `round`（第几轮调用的）：模型一次回复可以**并行**要好几个工具，
+  同一个 `round` 就是同一批，前端可以按 `round` 分组显示。
+  老记录没有 `round` 这个键（当时还没存），前端按可选字段处理。
+- **想要"边想边说"用 `POST /ai/chat/stream`**（body 完全一样），见下面流式一节。
+
+### 聊天教练（流式：边查边说）
+
+`POST /ai/chat/stream`，body 和 `/ai/chat` 一样。返回 `text/event-stream`，每帧 `data: {json}\n\n`。
+
+| `type` | 说明 | 关键字段 |
+| --- | --- | --- |
+| `start` | 立刻发（~50ms），用来拿到 `session_key` | `session_key`、`rounds_max` |
+| `tool` | 每次查数据前发，用来显示"正在干嘛" | `name`、`label`（中文）、`round` |
+| `ping` | 静默超过 5 秒发一次，只用来保活 | —— |
+| `delta` | 回答正文的增量 | `text` |
+| `done` | 结束，`answer` 是完整文本（用它覆盖气泡做保底） | `answer`、`rounds`、`usage`、`tool_calls` |
+| `error` | 出错 | `message` |
+
+```
+data: {"type": "start", "session_key": "7bcb654b55e2", "rounds_max": 4}
+
+data: {"type": "tool", "name": "list_recent_runs", "label": "正在查最近的跑步记录", "round": 1}
+
+data: {"type": "delta", "text": "## 最近 10 次跑步\n"}
+
+data: {"type": "done", "answer": "……", "session_key": "7bcb654b55e2",
+       "rounds": 3, "usage": {"prompt_tokens": 11234, "completion_tokens": 624},
+       "tool_calls": [{"name": "list_recent_runs", "args": {}, "round": 1}]}
+```
+
+- `tool_calls` 里也带 `round`，和上面的 `tool` 帧一致（同一 `round` = 模型同一批并行要的工具）。
+
+- 实测：首帧 0.05s，`tool` 帧 2.2s / 3.3s，第一个字 6.1s，共 21 段 delta。
+- 前端：`EventSource` 带不了 `Authorization` 头，H5 用 `fetch` + `body.getReader()` 按 `\n\n` 切帧；
+  原生 App 端 `uni.request({enableChunked:true})` + `onChunkReceived` **未在本项目实测**，
+  建议先用 `/ai/run/{id}/analyze/stream` 验证能否收到多帧。
+- 断开也安全：后端会把已经吐出来的半截存进库（末尾带"（回答中断）"），下次追问能接上。
 
 ### 会话列表（做"历史对话"页面必须先调它）
 
@@ -530,6 +585,7 @@ data: {"done": true, "cached": false, "usage": {"completion_tokens": 335}}
   "total": 3,
   "items": [
     {
+      "id": 12,
       "session_key": "2461eda490aa",
       "title": "我跑步心率漂移8%，这样算正常吗？",
       "summary": "目标：日常训练咨询，暂无比赛日期\n已确认：心率漂移8%属中等水平…\n注意：静息心率无诊断阈值…",
@@ -554,7 +610,7 @@ data: {"done": true, "cached": false, "usage": {"completion_tokens": 335}}
 - 打开某个会话：拿 `session_key` 去 `GET /ai/chat/{session_key}`；继续追问：
   `POST /ai/chat` 时把同一个 `session_key` 带上。
 
-### 改标题 / 删会话
+### 改标题 / 删会话 / 删对话
 
 ```http
 PATCH /ai/chat/{session_key}
@@ -571,8 +627,10 @@ PATCH /ai/chat/{session_key}
 | 404 | `找不到这个会话` |
 | 422 | 标题为空、全是空格、或超过 30 字 |
 
+**删会话**（整个对话连消息一起删）：
+
 ```http
-POST /ai/chat/delete
+DELETE /ai/chat/sessions
 { "session_keys": ["2461eda490aa", "8f3c1b7d2e11"] }
 ```
 
@@ -580,9 +638,28 @@ POST /ai/chat/delete
 { "deleted": 2 }
 ```
 
-- 一次最多 50 个；`deleted` 只算**真的删掉**的（传了不存在的 key 不报错、也不计数）。
+- 一次最多 50 个；只传 1 个就是删单条会话。
+- `deleted` 只算**真的删掉**的（传了不存在的 key 不报错、也不计数）。
 - 删的是"会话 + 里面所有消息"两份数据，删完 `GET /ai/chat/{session_key}` 返回 `total: 0`。
 - 只能删自己的；删别人的 key 会返回 `{"deleted": 0}`。
+
+**删对话消息**（只删某几条，会话还在）：
+
+```http
+DELETE /ai/chat/messages
+{ "message_ids": [128, 129] }
+```
+
+```json
+{ "deleted": 2 }
+```
+
+- `message_ids` 来自 `GET /ai/chat/{session_key}` 返回的 `items[].id`；一个就是单条，多个最多 200 个。
+- 删完后端会自动重算这个会话的 `total` / `ended_at`，列表页不会出现"显示 8 条其实只剩 5 条"。
+- 一个会话的消息被删光后，会话本身也会自动消失（列表里不再出现）。
+- 只能删自己的消息；别人的 id 会返回 `{"deleted": 0}`。
+
+> ⚠️ 旧的 `POST /ai/chat/delete` 已下线（改成 `DELETE /ai/chat/sessions`），前端记得改。
 
 ### 对话概要（`summary`）是什么
 

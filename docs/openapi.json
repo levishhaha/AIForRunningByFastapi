@@ -1224,7 +1224,7 @@
         "tags": [
           "ai"
         ],
-        "summary": "AI 聊天：带工具调用的教练",
+        "summary": "AI聊天，带工具调用的教练",
         "operationId": "ai_chat_ai_chat_post",
         "requestBody": {
           "content": {
@@ -1246,6 +1246,50 @@
                   "type": "object",
                   "title": "Response Ai Chat Ai Chat Post"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/ai/chat/stream": {
+      "post": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "AI聊天（流式 SSE）",
+        "operationId": "ai_chat_stream_ai_chat_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -1317,20 +1361,64 @@
             }
           }
         }
-      }
-    },
-    "/ai/chat/delete": {
-      "post": {
+      },
+      "delete": {
         "tags": [
           "ai"
         ],
         "summary": "AI 聊天：删除会话（支持批量）",
-        "operationId": "ai_chat_delete_ai_chat_delete_post",
+        "operationId": "ai_chat_delete_ai_chat_sessions_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ChatDeleteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatDeleteResultOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ai/chat/messages": {
+      "delete": {
+        "tags": [
+          "ai"
+        ],
+        "summary": "AI 聊天：删除对话消息（单条或批量）",
+        "operationId": "ai_chat_delete_messages_ai_chat_messages_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatMessageDeleteRequest"
               }
             }
           },
@@ -1342,7 +1430,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChatDeleteResultOut"
+                  "$ref": "#/components/schemas/ChatMessageDeleteResultOut"
                 }
               }
             }
@@ -2000,6 +2088,39 @@
         ],
         "title": "ChatHistoryOut"
       },
+      "ChatMessageDeleteRequest": {
+        "properties": {
+          "message_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Message Ids",
+            "description": "要删的消息 id，来自 GET /ai/chat/{session_key} 返回的 items[].id；一个就是单条，多个就是批量"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message_ids"
+        ],
+        "title": "ChatMessageDeleteRequest"
+      },
+      "ChatMessageDeleteResultOut": {
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted",
+            "description": "真的删掉了几条消息（不属于你的 id 不会被删，也不会计入）"
+          }
+        },
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "title": "ChatMessageDeleteResultOut"
+      },
       "ChatMessageOut": {
         "properties": {
           "id": {
@@ -2013,6 +2134,47 @@
           "content": {
             "type": "string",
             "title": "Content"
+          },
+          "tool_calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tool Calls",
+            "description": "这条回答查了哪些数据：[{\"name\": \"list_recent_runs\", \"args\": {...}}]"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usage",
+            "description": "消耗的 token：{\"prompt_tokens\": 1234, \"completion_tokens\": 567}"
+          },
+          "rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rounds",
+            "description": "查了几轮才答出来（1 = 一次就答完）"
           },
           "created_at": {
             "type": "string",
@@ -2097,6 +2259,12 @@
       },
       "ChatSessionOut": {
         "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id",
+            "description": "会话 id（数据库 chat_session 的主键，前端当本地 key 或做单条删除请求更稳）",
+            "default": 0
+          },
           "session_key": {
             "type": "string",
             "title": "Session Key",

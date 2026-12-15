@@ -373,9 +373,8 @@ def search(query: str, top_k: int = 3, max_per_page: int = 2) -> list[dict]:
     """
     if not query or not query.strip():
         return []
+    # 知识库没开
     if not settings.kb_enabled:
-        # 总开关关掉时，上层（聊天工具/分析 payload）看到的就是"查不到"，
-        # 于是自然退化成"没有知识库"的老行为
         return []
 
     index = load()

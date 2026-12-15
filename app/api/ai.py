@@ -6,6 +6,7 @@
    直接返回分析文字，前端拿来就能显示。
 """
 import json
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
@@ -21,6 +22,8 @@ from app.schemas.chat import (
     ChatDeleteRequest,
     ChatDeleteResultOut,
     ChatHistoryOut,
+    ChatMessageDeleteRequest,
+    ChatMessageDeleteResultOut,
     ChatMessageOut,
     ChatRenameRequest,
     ChatRequest,
@@ -31,6 +34,8 @@ from app.services import ai_service, chat_service, llm_client
 from app.services.format_rules import sanitize_markdown
 
 router = APIRouter(prefix="/ai", tags=["ai"])
+
+logger = logging.getLogger(__name__)
 
 
 '''单次跑步复盘：把这次跑步的数据整理成 AI 能读的一小包'''
@@ -160,12 +165,8 @@ async def analyze_run(
 '''
 
 
+"""把字典包成 SSE 的一帧。"""
 def _sse(obj: dict) -> str:
-    """把字典包成 SSE 的一帧。
-
-    SSE（Server-Sent Events）就是浏览器原生的"服务器一直往下推消息"的协议，
-    格式固定成：data: <一行内容> 再加两个换行。前端用 fetch + ReadableStream 读。
-    """
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
@@ -348,10 +349,10 @@ async def analyze_run_structured(
         "usage": usage,
     }
 
-
+# ---------------------------------------------------上面六个接口暂时用不上，chat路由也不会读以上接口生成的内容-------------------------------------
 # ============ 聊天教练（工具调用） ============
-'''跟教练聊聊（会自己决定查哪些数据，多轮工具调用）'''
-@router.post("/chat", status_code=status.HTTP_200_OK, summary="AI 聊天：带工具调用的教练")
+'''跟教练聊聊'''
+@router.post("/chat", status_code=status.HTTP_200_OK, summary="AI聊天，带工具调用的教练")
 async def ai_chat(
     data: ChatRequest,
     db: AsyncSession = Depends(get_db),
@@ -366,7 +367,49 @@ async def ai_chat(
     return result
 
 
-'''我的会话列表（前端做历史列表用：这里才拿得到 session_key）'''
+"""流式聊天：把 chat_service.stream_chat 的事件原样转发成 SSE 帧。相当于一个外壳"""
+async def _stream_chat(user_id: int, data: ChatRequest):
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            yield _sse({"type": "error", "message": "用户不存在"})
+            return
+        try:
+            # stream_chat是生成器，为什么能for循环呢？因为for本质是“问”stream_chat是否有下一个输出，有的话就能for循环。
+            async for event in chat_service.stream_chat(db, user, data.message, data.session_key):
+                yield _sse(event)
+        except llm_client.LlmError as exc:
+            yield _sse({"type": "error", "message": exc.detail})
+        except ValueError as exc:
+            yield _sse({"type": "error", "message": str(exc)})
+        except Exception as exc:  # noqa: BLE001 —— 流里出错只能发给前端，不能返回 500 了
+            logger.exception("聊天流式出错")
+            yield _sse({"type": "error", "message": f"服务器出错了：{exc}"})
+
+
+'''跟教练聊天（流式：边想边说，前端能边收边显示）'''
+@router.post(
+    "/chat/stream",
+    status_code=status.HTTP_200_OK,
+    summary="AI聊天（流式 SSE）",
+)
+async def ai_chat_stream(
+    data: ChatRequest,
+    current_user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    return StreamingResponse(
+        _stream_chat(current_user.id, data),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            # nginx 看到这个头就不再缓冲，否则流会被攒成一坨再发过来
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+'''我的会话列表'''
 @router.get(
     "/chat/sessions",
     status_code=status.HTTP_200_OK,
@@ -385,9 +428,9 @@ async def ai_chat_sessions(
     )
 
 
-'''批量删会话（可一次传多个 session_key）'''
-@router.post(
-    "/chat/delete",
+'''批量删会话,可一次传多个 session_key（传 1 个就是删单条会话）'''
+@router.delete(
+    "/chat/sessions",
     status_code=status.HTTP_200_OK,
     response_model=ChatDeleteResultOut,
     summary="AI 聊天：删除会话（支持批量）",
@@ -401,7 +444,23 @@ async def ai_chat_delete(
     return ChatDeleteResultOut(deleted=deleted)
 
 
-'''改会话标题（改过之后系统不会再自动覆盖）'''
+'''删对话：一个 id 删单条，多个 id 批量删（会话还在，只删消息）'''
+@router.delete(
+    "/chat/messages",
+    status_code=status.HTTP_200_OK,
+    response_model=ChatMessageDeleteResultOut,
+    summary="AI 聊天：删除对话消息（单条或批量）",
+)
+async def ai_chat_delete_messages(
+    data: ChatMessageDeleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChatMessageDeleteResultOut:
+    deleted = await chat_service.delete_messages(db, current_user, data.message_ids)
+    return ChatMessageDeleteResultOut(deleted=deleted)
+
+
+'''改会话标题,改过之后系统不会再自动覆盖'''
 @router.patch(
     "/chat/{session_key}",
     status_code=status.HTTP_200_OK,
@@ -419,7 +478,7 @@ async def ai_chat_rename(
     return {"session_key": session.session_key, "title": session.title, "detail": "标题已更新"}
 
 
-'''看某个会话之前的聊天记录（换手机 / 重新打开页面要用）'''
+'''看某个会话之前的聊天记录'''
 @router.get(
     "/chat/{session_key}",
     status_code=status.HTTP_200_OK,

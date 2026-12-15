@@ -10,6 +10,10 @@ async_engine = create_async_engine(
     echo=settings.sql_echo,  # True 时在控制台打印每条 SQL
     pool_size=settings.pool_size,  # 连接池常备连接数
     max_overflow=settings.max_overflow,  # 高峰期允许临时多开几个
+    # 用之前先试一下这条连接还活着（SELECT 1）；死了就换一条。
+    # 为什么需要：流式接口被前端断开时，正在跑的查询会被取消，底层连接可能被
+    # aiosqlite 关掉但连接池还当它是好的，下个请求就会撞 "no active connection"。
+    pool_pre_ping=True,
 )
 
 '''数据库会话工厂'''

@@ -104,7 +104,7 @@ def _me_block(profile: UserProfile | None, activity: Activity) -> tuple[dict, li
     return block, gaps
 
 
-'''单次跑步的 payload：跑完立刻复盘用'''
+'''单次跑步的 payload'''
 async def build_run_payload(
     db: AsyncSession, user: User, activity_id: int
 ) -> dict | None:
@@ -123,12 +123,11 @@ async def build_run_payload(
     ).scalar_one_or_none()
     me, gaps = _me_block(profile, activity)
 
-    # ---- 分段：只挑前 2 + 后 3 + 最快 + 最慢 ----
+    # 分段
     laps = (
         await db.execute(
             select(ActivityLap)
             .where(ActivityLap.activity_id == activity.id, ActivityLap.group_type == 0)
-            .order_by(ActivityLap.lap_index.asc())
         )
     ).scalars().all()
 

@@ -1,14 +1,7 @@
-"""回答排版规范 —— 前端只解析这里列出的 Markdown 标记。
-
-为什么单独放一个文件：
-    聊天的回答、跑步分析、周复盘、"今天该不该练"，全都要遵守同一套排版规则。
-    写成一份常量再拼进各自的提示词，改一次全部生效，不用在四个地方各改一遍
-    （也避免改漏以后前端突然渲染不出来）。
-"""
 
 FORMAT_RULES = """
 【回答排版规范（必须遵守）】
-回复用 Markdown，并且**只允许**用下面这些标记（前端只解析这些，用了别的会被丢掉）：
+回复用 Markdown，并且**只允许**用下面这些标记：
 1. 小标题：`##` 二级标题、`###` 三级标题（不要用 `#` 一级标题）
 2. 强调：`**加粗**`，只用在关键数字、结论、注意事项上
 3. 列表：`-` 无序列表；`1.` 有序列表（步骤、计划用这个）
@@ -47,27 +40,42 @@ _H1 = re.compile(r"(?m)^#\s+")
 _CELL_BOLD = re.compile(r"\*\*(.+?)\*\*")
 
 
+def _sanitize_line(line: str) -> str:
+    """清洗一行。"""
+    stripped = line.strip()
+    # 表格行：以 | 开头（| --- | 那种分隔行里没有星号，顺手清也无害）
+    if stripped.startswith("|") and stripped.count("|") >= 2:
+        return _CELL_BOLD.sub(r"\1", line)
+    return _H1.sub("## ", line)
+
+
+'''清洗 Markdown 文本'''
 def sanitize_markdown(text: str) -> str:
-    """把模型输出里"前端渲染不出来"的写法清掉。
-
-    为什么要在后端做：提示词里已经写了三遍"表格单元格别加粗"，模型还是会写
-    `| 总距离 | **21.66 km** |`（它觉得数字重要就想加粗）。与其反复劝，不如
-    返回前统一清一遍 —— 这一步是确定性的，不花 token，也不会改变内容。
-
-    只做两件事，别的都保留：
-        1. 表格行里的 `**加粗**` → 去掉星号
-        2. 行首的 `# 一级标题` → 降成 `##`
-    """
     if not text:
         return text
+    return "\n".join(_sanitize_line(line) for line in text.split("\n"))
 
-    lines: list[str] = []
-    for line in text.split("\n"):
-        stripped = line.strip()
-        # 表格行：以 | 开头（| --- | 那种分隔行里没有星号，顺手清也无害）
-        if stripped.startswith("|") and stripped.count("|") >= 2:
-            line = _CELL_BOLD.sub(r"\1", line)
-        else:
-            line = _H1.sub("## ", line)
-        lines.append(line)
-    return "\n".join(lines)
+
+'''流式输出清洗'''
+class StreamSanitizer:
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        # 累积 chunk ，直到遇到换行符才清洗并返回完整行。没换行符就先攒着。
+        if not chunk:
+            return ""
+        self._pending += chunk
+        if "\n" not in self._pending:
+            return ""
+
+        out: list[str] = []
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            out.append(_sanitize_line(line) + "\n")
+        return "".join(out)
+
+    def flush(self) -> str:
+        # 流结束：把剩下没换行的尾巴放出去
+        tail, self._pending = self._pending, ""
+        return _sanitize_line(tail) if tail else ""
