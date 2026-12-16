@@ -1,56 +1,35 @@
-"""聊天教练（带工具调用的"真 agent"）。
 
-和前面两个 analyze 的区别：
-    analyze（文字版 / JSON 版）= 一次把数据全塞给模型，不给工具。
-    这里是"模型自己决定查什么"：它先看一眼你的问题，缺数据就去调工具，
-    拿到结果再答。所以能回答"上周哪天最累"这种事先无法预知要查什么的问题。
-
-    | 做法       | 快慢      | 花钱        | 适合                     |
-    | ---------- | --------- | ----------- | ------------------------ |
-    | prefetch   | 1 次调用  | 最省        | 单次复盘、周复盘（固定）  |
-    | 工具调用   | 1~4 次调用| 贵 2~3 倍   | 自由追问、跨活动对比      |
-
-所以：能预知的问题别用聊天，用 analyze。聊天只留给"用户想问什么我不知道"的场合。
-
-安全底线：
-    - 所有工具都在服务端注入 user_id，模型传不进来（它只能给 days / activity_id）
-    - 只能读，不能写（不能改数据、不能删数据）
-    - get_run_detail 内部按 user_id 过滤，问别人的活动拿到的是"不存在"
-"""
 import asyncio
 import json
 import logging
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import datetime
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import AsyncSessionLocal
-from app.models.activity import Activity
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
-from app.models.daily_metrics import DailyMetric
-from app.models.user import User, UserProfile
+from app.models.user import User
 from app.core.config import settings
 from app.services import ai_service, kb_service, llm_client
+# 工具说明书和工具实现都拆到 chat_service_tools.py 了，这里只拿要用的
+from app.services.chat_service_tools import active_tools, run_tool, tool_label
 from app.services.format_rules import FORMAT_RULES, StreamSanitizer, sanitize_markdown
 
 logger = logging.getLogger(__name__)
 
-# 一次聊天最多让模型"查几次"；到了就强制它用现有信息回答，防止无限循环烧钱
+# 模型循环回答次数
 MAX_ROUNDS = 4
-# 带多少条历史（1 问 1 答算 2 条）。太多会把上下文撑爆
+# 塞进上下文的历史消息条数
 HISTORY_LIMIT = 12
-# 用户一句话最长多少字（超了直接截断，避免有人灌垃圾）
+# 用户输入内容长度限制
 MAX_QUESTION_CHARS = 500
-# 攒够多少条"还没进摘要"的消息就重写一次摘要（12 条 = 6 个来回）
+# 满12次消息进行一次摘要
 SUMMARY_TRIGGER_MESSAGES = 12
-# 摘要的长度上限（字）。100 字写不下具体数字，300 字才够放"目标/已确认/注意"三段
+# 摘要字数上限
 SUMMARY_MAX_CHARS = 300
-
-# 知识库查询结果的小缓存（同一个问题在一次进程里只算一次；200 条封顶，防止无限涨）
-_KB_CALL_CACHE: dict[str, dict] = {}
 
 # 后台摘要任务的引用。不存起来的话任务可能被垃圾回收提前收走
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
@@ -81,291 +60,25 @@ SYSTEM_PROMPT_KB = """9. 凡是"正常吗""该多少""这样行不行"这类**�
 SYSTEM_PROMPT = SYSTEM_PROMPT_BASE + SYSTEM_PROMPT_KB
 
 # 哪些问题算"必须查数据"。
-# 为什么需要这个硬拦：实测模型会照着上一轮那张表格的格式，直接编出一张"最近 10 次课"
-# 的表（id、日期、距离全对不上库里的数据），而且一个字都不查 —— 提示词劝不住，
-# 只能在协议层强制它调工具（tool_choice="required"）。
 _DATA_QUESTION_HINTS = (
     "跑", "训练", "公里", "km", "配速", "心率", "步频", "步幅", "活动", "记录",
     "距离", "周", "月", "号", "天", "id", "课", "几次",
 )
 
 
+'''这句话是不是在问数据（问数据就必须先查工具，不许凭印象答）。'''
 def _must_call_tool(question: str) -> bool:
-    """这句话是不是在问数据（问数据就必须先查工具，不许凭印象答）。"""
     lowered = question.lower()
     for hint in _DATA_QUESTION_HINTS:
         if hint in lowered:
             return True
     return False
 
-# 工具清单（给模型看的说明书）。注意：user_id 不在参数里 —— 那是服务端塞的
-TOOLS: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "list_recent_runs",
-            "description": "列出最近的跑步记录（时间、距离、配速、心率、训练负荷）",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "days": {"type": "integer", "description": "看最近多少天，默认 30"},
-                    "limit": {"type": "integer", "description": "最多几条，默认 10"},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_run_detail",
-            "description": "查某一次跑步的详细数据（分段每公里、各项特征、心率配速曲线）",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "activity_id": {"type": "integer", "description": "活动 id（可从 list_recent_runs 得到）"}
-                },
-                "required": ["activity_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_daily_health",
-            "description": "查最近几天的身体状态：睡眠、HRV、静息心率、恢复百分比、训练负荷",
-            "parameters": {
-                "type": "object",
-                "properties": {"days": {"type": "integer", "description": "最近多少天，默认 7"}},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_week_summary",
-            "description": "查最近一周的汇总：跑了几次、总里程、总负荷、身体状态趋势",
-            "parameters": {
-                "type": "object",
-                "properties": {"days": {"type": "integer", "description": "最近多少天，默认 7"}},
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_my_profile",
-            "description": "查我的基准值：最大心率、静息心率、阈值配速、VO2max、体重",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "search_kb",
-            "description": (
-                "查跑步知识库（184 篇中文/英文资料，每条带证据等级）：训练方法、心率区间、"
-                "配速策略、伤病、恢复、营养、装备。问'正常范围/该多少/行不行'这类标准问题时用它"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "关键词，用中文口语就行，比如'心率漂移多少算正常'"}
-                },
-                "required": ["query"],
-            },
-        },
-    },
-]
 
-
-def active_tools() -> list[dict]:
-    """按开关返回可用的工具清单。关掉知识库时，连 search_kb 这个工具都不给模型看。"""
-    if settings.kb_enabled:
-        return TOOLS
-    # 知识库关闭的情况
-    result = []
-    for tool in TOOLS:
-        if tool["function"]["name"] != "search_kb":
-            result.append(tool)
-    return result
-
-
-"""生成一个会话标id"""
+'''生成一个会话标id'''
 def new_session_key() -> str:
     # 生成一个随机uuid128位（a3f1e2d4-7b8c-4d9e-...），.hex去掉中间的-，[:12]取前12位
     return uuid.uuid4().hex[:12]
-
-
-# ---------------- 下面是 5 个工具的真正实现 ----------------
-'''每个工具都返回 dict（会被 json.dumps 塞回给模型）'''
-
-
-'''获得最近跑步数据摘要'''
-async def _tool_list_recent_runs(db: AsyncSession, user: User, args: dict) -> dict:
-    days = max(1, min(int(args.get("days") or 30), 365))
-    limit = max(1, min(int(args.get("limit") or 10), 30))
-    since = datetime.now() - timedelta(days=days)
-    rows = (
-        await db.execute(
-            select(Activity)
-            .where(Activity.user_id == user.id, Activity.start_time >= since)
-            .order_by(Activity.start_time.desc())
-            .limit(limit)
-        )
-    ).scalars().all()
-    return {
-        "count": len(rows),
-        "items": [
-            {
-                "activity_id": row.id,
-                "date": row.start_time.date().isoformat() if row.start_time else None,
-                "name": row.name,
-                "distance_km": round((row.distance_meters or 0) / 1000, 2),
-                "duration_s": row.duration_seconds,
-                "avg_pace_s": row.avg_pace_s,
-                "avg_hr": row.avg_hr,
-                "max_hr": row.max_hr,
-                "training_load": row.training_load,
-            }for row in rows
-        ],
-    }
-
-
-'''单次跑步详情'''
-async def _tool_get_run_detail(db: AsyncSession, user: User, args: dict) -> dict:
-    try:
-        activity_id = int(args.get("activity_id"))
-    except (TypeError, ValueError):
-        return {"error": "activity_id 需要是整数"}
-
-    payload = await ai_service.build_run_payload(db, user, activity_id)
-    if payload is None:
-        return {"error": "找不到这条活动（也可能不属于你）"}
-    # 把提示词摘掉，只把数据给模型；curve 太长的话只留前后各 10 格，省 token
-    data = {k: v for k, v in payload.items() if k != "prompt"}
-    curve = data.get("curve") or {}
-    if isinstance(curve, dict):
-        for key in ("pace_s", "hr", "cadence"):
-            series = curve.get(key)
-            if isinstance(series, list) and len(series) > 20:
-                curve[key] = series[:10] + series[-10:]
-    return data
-
-
-'''每日身体数据'''
-async def _tool_get_daily_health(db: AsyncSession, user: User, args: dict) -> dict:
-    days = max(1, min(int(args.get("days") or 7), 30))
-    since = date.today() - timedelta(days=days)
-    rows = (
-        await db.execute(
-            select(DailyMetric)
-            .where(DailyMetric.user_id == user.id, DailyMetric.date >= since)
-            .order_by(DailyMetric.date.asc())
-        )
-    ).scalars().all()
-    return {
-        "count": len(rows),
-        "items": [
-            {
-                "date": row.date.isoformat(),
-                "sleep_total_min": row.sleep_total_min,
-                "resting_hr": row.resting_hr,
-                "hrv_avg": row.hrv_avg,
-                "hrv_baseline": row.hrv_baseline,
-                "hrv_status": row.hrv_status,
-                "recovery_percent": row.recovery_percent,
-                "recovery_level": row.recovery_level,
-                "load_short": row.load_short,
-                "load_long": row.load_long,
-                "acwr": row.acwr,
-            }
-            for row in rows
-        ],
-    }
-
-
-'''周报汇总'''
-async def _tool_get_week_summary(db: AsyncSession, user: User, args: dict) -> dict:
-    days = max(1, min(int(args.get("days") or 7), 30))
-    payload = await ai_service.build_week_payload(db, user, days=days)
-    return {k: v for k, v in payload.items() if k != "prompt"}
-
-
-'''获取个人资料'''
-async def _tool_get_my_profile(db: AsyncSession, user: User, args: dict) -> dict:
-    profile = (
-        await db.execute(select(UserProfile).where(UserProfile.user_id == user.id))
-    ).scalar_one_or_none()
-    if profile is None:
-        return {"error": "用户还没填个人资料（身高体重、最大心率等）"}
-    return {
-        "max_hr": profile.max_hr,
-        "resting_hr": profile.resting_hr,
-        "threshold_pace_s": profile.threshold_pace_s,
-        "vo2max": profile.vo2max,
-        "weight_kg": profile.weight_kg,
-        "height_cm": profile.height_cm,
-    }
-
-
-'''跑步知识库检索'''
-async def _tool_search_kb(db: AsyncSession, user: User, args: dict) -> dict:
-    query = str(args.get("query") or "").strip()
-    if not query:
-        return {"error": "query 不能为空"}
-
-    # 同一个问题可能反复提问，将第一次的回答返回
-    if query in _KB_CALL_CACHE:
-        return _KB_CALL_CACHE[query]
-
-    hits = kb_service.search(query, top_k=3, max_per_page=2)
-    if not hits:
-        result = {
-            "query": query,
-            "count": 0,
-            "text": "",
-            "note": "知识库没有匹配内容。直接告诉用户'资料里没查到'，不要凭印象给阈值，也不要反复换关键词查",
-        }
-    else:
-        result = {
-            "query": query,
-            "count": len(hits),
-            "text": kb_service.build_block(hits, max_chars=1800),
-            "note": (
-                "证据等级：strong > moderate > limited > weak，contested 表示资料里有分歧。"
-                "如果这段内容里没有用户问的那个具体数字，就照实说'资料里没给这个数'，"
-                "最多再换一次说法，不要连续查三次以上"
-            ),
-        }
-
-    if len(_KB_CALL_CACHE) < 200:
-        _KB_CALL_CACHE[query] = result
-    return result
-
-
-_TOOL_FUNCS = {
-    "list_recent_runs": _tool_list_recent_runs,
-    "get_run_detail": _tool_get_run_detail,
-    "get_daily_health": _tool_get_daily_health,
-    "get_week_summary": _tool_get_week_summary,
-    "get_my_profile": _tool_get_my_profile,
-    "search_kb": _tool_search_kb,
-}
-
-
-async def run_tool(db: AsyncSession, user: User, name: str, args: dict) -> dict:
-    """执行一个工具。任何异常都转成 {"error": ...} 还给模型，不让整个聊天挂掉。"""
-    func = _TOOL_FUNCS.get(name)
-    if func is None:
-        return {"error": f"没有这个工具：{name}"}
-    try:
-        return await func(db, user, args or {})
-    except Exception as exc:  # noqa: BLE001 - 工具报错不该让用户看到 500
-        logger.exception("工具 %s 执行失败", name)
-        return {"error": f"工具执行失败：{type(exc).__name__}"}
 
 
 # ---------------- 聊天主流程 ----------------
@@ -410,17 +123,8 @@ async def save_message(
     return message
 
 
+'''获取会话列表'''
 async def list_sessions(db: AsyncSession, user: User, limit: int = 20) -> list[dict]:
-    """列出"我"聊过的会话（新的在前），前端靠它拿到所有 session_key。
-
-    为什么需要它：`GET /ai/chat/{session_key}` 得先知道 key，
-    而 key 只在聊天响应里出现过一次 —— 关掉页面就找不回来了。
-    所以必须有个"会话列表"，否则前端没法做历史列表。
-
-    现在从 `chat_session` 表直接查（标题/摘要/起止时间都在表里），
-    再补一次"每个会话最后说了什么"当预览：一条 group by 拿每组最大 id，
-    再一条按 id 取内容 —— 总共 2 条 SQL，不随消息数量变慢。
-    """
     sessions = (
         await db.execute(
             select(ChatSession)
@@ -526,27 +230,6 @@ async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatS
         session.ended_at = last_at
 
     if session.title_source not in ("manual", "ai"):
-        '''
-        # 截取第一条消息的前 30 个字作为标题。但是现在来看不需要。
-        first_user = (
-            await db.execute(
-                select(ChatMessage)
-                .where(
-                    ChatMessage.user_id == session.user_id,
-                    ChatMessage.session_key == session.session_key,
-                    ChatMessage.role == "user",
-                )
-                .order_by(ChatMessage.id.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        text = (first_user.content if first_user else "").strip().replace("\n", " ")
-        if text:
-            if not session.title:
-                session.title = text[:30] + ("…" if len(text) > 30 else "")
-            if session.title_source != "ai":
-                session.title_source = "auto"
-        '''
         text = "新对话"
         if not session.title:
             session.title = text
@@ -558,8 +241,8 @@ async def refresh_session_stats(db: AsyncSession, session: ChatSession) -> ChatS
     return session
 
 
+'''有多少条消息还没进摘要（id 大于水位线）。'''
 async def count_pending_messages(db: AsyncSession, session: ChatSession) -> int:
-    """有多少条消息还没进摘要（id 大于水位线）。"""
     return int(
         (
             await db.execute(
@@ -579,6 +262,7 @@ SUMMARY_SYSTEM_PROMPT = (
 )
 
 
+'''把旧摘要和最近的对话拼成 prompt 给模型，让它重写成新的摘要'''
 def _build_summary_prompt(old_summary: str, rows: list[ChatMessage]) -> str:
     transcript = "\n".join(
         f"{'用户' if row.role == 'user' else '教练'}：{row.content}" for row in rows
@@ -601,13 +285,8 @@ def _build_summary_prompt(old_summary: str, rows: list[ChatMessage]) -> str:
 4. 只输出这三行摘要"""
 
 
+'''把"还没进摘要"的消息压进 summary（滚动重写）'''
 async def summarize_session(db: AsyncSession, session: ChatSession) -> bool:
-    """把"还没进摘要"的消息压进 summary（滚动重写）。
-
-    返回是否真的写了。
-    失败不抛异常：摘要只是锦上添花，不能因为它让聊天报错；
-    水位线不动，下次聊完会自然重试。
-    """
     rows = (
         await db.execute(
             select(ChatMessage)
@@ -652,15 +331,15 @@ async def summarize_session(db: AsyncSession, session: ChatSession) -> bool:
     return True
 
 
+'''够 12 条没进摘要的消息就重写一次。返回是否写了。'''
 async def maybe_summarize(db: AsyncSession, user: User, session: ChatSession) -> bool:
-    """够 12 条没进摘要的消息就重写一次。返回是否写了。"""
     if await count_pending_messages(db, session) < SUMMARY_TRIGGER_MESSAGES:
         return False
     return await summarize_session(db, session)
 
 
+'''后台任务：自己开一个数据库会话（原来那个请求结束了就关了）。'''
 async def _summarize_job(user_id: int, session_key: str) -> None:
-    """后台任务：自己开一个数据库会话（原来那个请求结束了就关了）。"""
     try:
         async with AsyncSessionLocal() as db:
             user = await db.get(User, user_id)
@@ -680,15 +359,12 @@ async def _summarize_job(user_id: int, session_key: str) -> None:
         logger.exception("后台摘要任务失败：user=%s session=%s", user_id, session_key)
 
 
+'''丢到后台去总结，不拖慢这次回答。'''
 def spawn_summarize(user_id: int, session_key: str) -> None:
-    """丢到后台去总结，不拖慢这次回答。
-
-    为什么不 await：总结要 1~3 秒、多花一次调用，用户没义务等它。
-    为什么失败也能接受：水位线没动，下次聊完会再来一次。
-    """
     task = asyncio.create_task(_summarize_job(user_id, session_key))
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
+
 
 
 # ---------------- 标题：改 / 自动生成 / 删除会话 ----------------
@@ -700,8 +376,8 @@ TITLE_SYSTEM_PROMPT = (
 )
 
 
+'''把模型输出清成"能直接显示"的标题'''
 def _clean_title(raw: str) -> str:
-    """把模型输出清成"能直接显示"的标题。"""
     text = (raw or "").strip()
     # 去掉常见的包装：引号、书名号、markdown 加粗、末尾句号
     for junk in ('"', "'", "“", "”", "‘", "’", "《", "》", "**", "`", "标题：", "标题:"):
@@ -711,13 +387,8 @@ def _clean_title(raw: str) -> str:
     return text[:TITLE_MAX_CHARS]
 
 
+'''用第一次问答生成一个概括型标题（B 方案：第一次回答后就生成）'''
 async def generate_title(db: AsyncSession, session: ChatSession) -> bool:
-    """用第一次问答生成一个概括型标题（B 方案：第一次回答后就生成）。
-
-    只花一次很小的调用（几百 token）。规则：
-        - 用户自己改过标题 → 不动
-        - 已经有 ai 标题 → 不重复生成
-    """
     if session.title_source in ("manual", "ai"):
         return False
 
@@ -769,7 +440,7 @@ async def generate_title(db: AsyncSession, session: ChatSession) -> bool:
     return True
 
 
-"""后台任务：生成标题。"""
+'''后台任务：生成标题。'''
 async def _title_job(user_id: int, session_key: str) -> None:
     try:
         async with AsyncSessionLocal() as db:
@@ -787,14 +458,14 @@ async def _title_job(user_id: int, session_key: str) -> None:
         logger.exception("后台标题任务失败：user=%s session=%s", user_id, session_key)
 
 
-"""丢到后台生成标题，不让用户等。"""
+'''丢到后台生成标题，不让用户等。'''
 def spawn_title(user_id: int, session_key: str) -> None:
     task = asyncio.create_task(_title_job(user_id, session_key))
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
-"""改标题。改完标成 manual，以后自动生成不会再覆盖。"""
+'''改标题。改完标成 manual，以后自动生成不会再覆盖。'''
 async def rename_session(db: AsyncSession, user: User, session_key: str, title: str) -> ChatSession | None:
     session = (
         await db.execute(
@@ -813,7 +484,7 @@ async def rename_session(db: AsyncSession, user: User, session_key: str, title: 
     return session
 
 
-"""批量删会话（连同里面的消息）。返回真的删了几个会话。"""
+'''批量删会话（连同里面的消息）。返回真的删了几个会话'''
 async def delete_sessions(db: AsyncSession, user: User, session_keys: list[str]) -> int:
     keys = [key.strip() for key in session_keys if key and key.strip()]
     if not keys:
@@ -844,16 +515,7 @@ async def delete_sessions(db: AsyncSession, user: User, session_keys: list[str])
     return len(found)
 
 
-"""删除单条 / 多条对话消息。返回真的删了几条。
-
-跟"删会话"的区别：
-    删会话 = 整个对话连锅端（chat_session + 里面所有 chat_message）
-    删对话 = 只删某几条消息（比如那句答错的），会话本身还在
-
-删完要重算会话统计（message_count / ended_at / 标题），
-否则列表页会显示"8 条消息"但点进去只剩 5 条。
-标题用的是第一句提问，如果第一句被删了，重算时会自动取新的第一句。
-"""
+'''删除单条 / 多条对话消息。返回真的删了几条。'''
 async def delete_messages(db: AsyncSession, user: User, message_ids: list[int]) -> int:
     # 去重 + 过滤非法 id，顺手保持顺序（dict 从 3.7 起有序）
     ids = [mid for mid in dict.fromkeys(message_ids) if isinstance(mid, int) and mid > 0]
@@ -901,33 +563,7 @@ async def delete_messages(db: AsyncSession, user: User, message_ids: list[int]) 
     return len(found_ids)
 
 
-# 工具的中文说明：流式时先把它发给前端，用户就知道"正在干嘛"，
-# 而不是盯着一个转圈等 5 秒。改了工具名记得同步这里（漏了会退回工具名原文）
-TOOL_LABELS = {
-    "list_recent_runs": "正在查最近的跑步记录",
-    "get_run_detail": "正在看这次跑步的细节",
-    "get_daily_health": "正在查最近的身体状态",
-    "get_week_summary": "正在汇总这一周",
-    "get_my_profile": "正在看你的个人资料",
-    "search_kb": "正在查跑步知识库",
-}
-
-
-def tool_label(name: str, args: dict | None = None) -> str:
-    """给前端看的"正在干嘛"文案。没有登记的工具就退回工具名。"""
-    label = TOOL_LABELS.get(name)
-    if not label:
-        return f"正在调用 {name}"
-    # 少数工具带上关键参数更直观（比如在看最近几天）
-    if isinstance(args, dict) and args.get("days"):
-        if name == "get_week_summary":
-            return f"正在汇总最近 {args['days']} 天"
-        if name == "get_daily_health":
-            return f"正在查最近 {args['days']} 天的身体状态"
-    return label
-
-
-"""给模型正在想的空窗期补心跳帧。"""
+'''给模型正在想的空窗期补心跳帧。'''
 async def _with_ping(agen, interval: float = 5.0):
     iterator = agen.__aiter__()
     task = asyncio.ensure_future(iterator.__anext__())
@@ -950,24 +586,13 @@ async def _with_ping(agen, interval: float = 5.0):
             task.cancel()
 
 
+'''聊天主流程：流式返回模型的回答。'''
 async def stream_chat(
     db: AsyncSession,
     user: User,
     question: str,
     session_key: str | None = None,
 ):
-    """问一句，一边算一边把过程发出去（yield 事件字典）。
-
-    事件类型（前端按 type 分支处理）：
-        {"type": "start",  "session_key", "rounds_max"}
-        {"type": "tool",   "name", "label", "round"}
-        {"type": "delta",  "text"}           ← 真正的回答增量
-        {"type": "done",   "answer", "session_key", "rounds", "usage", "tool_calls"}
-
-    为什么把它做成生成器、而不是"流式一个版本、非流式另一个版本"：
-        两份代码以后必然跑偏（改了一边忘一边）。所以流式这一份是唯一实现，
-        chat() 只是把它跑完、把 delta 拼起来 —— 两条路走同一套逻辑。
-    """
     # 处理一下输入：空格、None、过长
     question = (question or "").strip()
     if not question:
@@ -1206,21 +831,22 @@ async def stream_chat(
     }
 
 
-"""把多次调用的用量累加。"""
+'''把多次调用的用量累加。'''
 def _add_usage(total: dict, usage: dict | None) -> None:
     for key, value in (usage or {}).items():
         if isinstance(value, int):
             total[key] = total.get(key, 0) + value
 
 
+'''把缓冲里最后半行放出来，并拼成完整文本（不改 parts 以外的状态）。'''
 def _drain_partial(sanitizer: StreamSanitizer, parts: list[str]) -> str:
-    """把缓冲里最后半行放出来，并拼成完整文本（不改 parts 以外的状态）。"""
     tail = sanitizer.flush()
     if tail:
         parts.append(tail)
     return sanitize_markdown("".join(parts)).strip()
 
 
+'''出错时把已经生成的半截回答存下来。'''
 async def _save_partial(
     db: AsyncSession,
     user: User,
@@ -1230,11 +856,6 @@ async def _save_partial(
     usage: dict | None = None,
     rounds: int | None = None,
 ) -> None:
-    """出错时把已经生成的半截回答存下来。
-
-    为什么要存：一次聊天可能花好几次调用的钱，前端断了不代表钱没花。
-    加一句"回答中断"的提示，是为了下次追问时模型知道这段没说完，不会当结论用。
-    """
     if not text:
         return
     try:
@@ -1253,6 +874,7 @@ async def _save_partial(
         logger.exception("保存半截回答失败：session=%s", session_key)
 
 
+'''断开连接时用：把"存半截回答"这件事丢给一个独立任务。'''
 def _spawn_partial_save(
     user_id: int,
     session_key: str,
@@ -1261,11 +883,6 @@ def _spawn_partial_save(
     usage: dict | None = None,
     rounds: int | None = None,
 ) -> None:
-    """断开连接时用：把"存半截回答"这件事丢给一个独立任务。
-
-    为什么必须独立：请求被取消时，当前协程里任何 await 都会马上再抛一次
-    CancelledError，数据库操作根本跑不完，还会连带把连接弄坏。
-    """
     if not text:
         return
     task = asyncio.create_task(
@@ -1275,6 +892,7 @@ def _spawn_partial_save(
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
+'''独立任务：自己开一个数据库会话，把半截回答 + 会话统计写回去。'''
 async def _partial_save_job(
     user_id: int,
     session_key: str,
@@ -1283,7 +901,6 @@ async def _partial_save_job(
     usage: dict | None = None,
     rounds: int | None = None,
 ) -> None:
-    """独立任务：自己开一个数据库会话，把半截回答 + 会话统计写回去。"""
     try:
         async with AsyncSessionLocal() as db:
             user = await db.get(User, user_id)
@@ -1313,33 +930,3 @@ async def _partial_save_job(
     except Exception:
         logger.exception("后台保存半截回答失败：session=%s", session_key)
 
-
-async def chat(db: AsyncSession, user: User, question: str, session_key: str | None = None) -> dict:
-    """问一句，可能触发多轮工具调用，最后返回回答（非流式入口）。
-
-    返回 dict：answer / session_key / tool_calls（看它都查了什么）/ usage / rounds
-
-    实现上就是"把 stream_chat 跑完、把 delta 拼起来"—— 不另写一套逻辑，
-    免得以后流式和非流式的行为对不上。
-    """
-    result: dict = {
-        "session_key": "",
-        "answer": "",
-        "tool_calls": [],
-        "rounds": 0,
-        "usage": {},
-    }
-    async for event in stream_chat(db, user, question, session_key):
-        if event["type"] == "start":
-            result["session_key"] = event["session_key"]
-        elif event["type"] == "done":
-            result.update(
-                {
-                    "session_key": event["session_key"],
-                    "answer": event["answer"],
-                    "tool_calls": event["tool_calls"],
-                    "rounds": event["rounds"],
-                    "usage": event["usage"],
-                }
-            )
-    return result
